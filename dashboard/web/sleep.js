@@ -125,8 +125,9 @@ const fg = () => (cs.getPropertyValue("--text").trim() || "#1a1a1a");
 const mut = () => (cs.getPropertyValue("--muted").trim() || "#777");
 const acc = () => (cs.getPropertyValue("--accent").trim() || "#3972e6");
 const bd = () => (cs.getPropertyValue("--line").trim() || "#ddd");
-const GOOD = cs.getPropertyValue("--good").trim() || "#30a46c";
-const WARN = cs.getPropertyValue("--warn").trim() || "#e5484d";
+const GOOD = "#30a46c"; // the standalone report palette: green = at goal
+const WARN = "#e5484d"; // red = 7-night average trace
+const BLUE = "#3972e6"; // body clock: actual window
 let TIP = null;
 function tipEl() {
   if (!TIP) {
@@ -218,7 +219,7 @@ function chartDur(ss, roll) {
   const Y = (v) => y0 + (y1 - y0) * (1 - v / maxv);
   grid(s, x0, x1, y0, y1, [2 / 9.5, 4 / 9.5, 6 / 9.5, 8 / 9.5], ["2", "4", "6", "8"]);
   const bw = (x1 - x0) / ss.length;
-  ss.forEach((n, i) => el("rect", { x: x0 + i * bw + 1, y: Y(n.dur), width: Math.max(1, bw - 2), height: Y(0) - Y(n.dur), fill: n.dur >= 7 ? GOOD : acc(), opacity: 0.9 }, s));
+  ss.forEach((n, i) => el("rect", { x: x0 + i * bw + 1, y: Y(n.dur), width: Math.max(1, bw - 2), height: Y(0) - Y(n.dur), fill: n.dur >= 7 ? GOOD : n.dur < 6 ? WARN : acc(), opacity: 0.9 }, s));
   el("rect", { x: x0, y: Y(7.5), width: x1 - x0, height: Y(7) - Y(7.5), fill: GOOD, opacity: 0.12 }, s);
   el("line", { x1: x0, x2: x1, y1: Y(7), y2: Y(7), stroke: GOOD, "stroke-dasharray": "4 4" }, s);
   el("path", { d: roll.map((v, i) => (i ? "L" : "M") + (x0 + i * bw + bw / 2) + "," + Y(v)).join(""), fill: "none", stroke: WARN, "stroke-width": 2 }, s);
@@ -244,12 +245,12 @@ function chartClock(R) {
     el("line", { x1: ax, y1: ay, x2: bx, y2: by, stroke: mut() }, s);
     const [tx, ty] = pt(h, Rr + 26); const t = el("text", { x: tx, y: ty + 4, "text-anchor": "middle", "font-size": 11, fill: mut() }, s); t.textContent = String(h).padStart(2, "0");
   }
-  attachTip(arc(R.bedMed, R.wakeMed, Rr, acc(), 0.95), "<span class='tt-h'>actual median window</span><table><tr><td class='tt-mut'>in bed</td><td>" + fmtH(R.bedMed) + "\u2013" + fmtH(R.wakeMed) + "</td></tr><tr><td class='tt-mut'>bedtime spread</td><td>\u00b1" + fmtH(R.bedStd) + "</td></tr><tr><td class='tt-mut'>wake spread</td><td>\u00b1" + fmtH(R.wakeStd) + "</td></tr></table>");
+  attachTip(arc(R.bedMed, R.wakeMed, Rr, BLUE, 0.95), "<span class='tt-h'>actual median window</span><table><tr><td class='tt-mut'>in bed</td><td>" + fmtH(R.bedMed) + "\u2013" + fmtH(R.wakeMed) + "</td></tr><tr><td class='tt-mut'>bedtime spread</td><td>\u00b1" + fmtH(R.bedStd) + "</td></tr><tr><td class='tt-mut'>wake spread</td><td>\u00b1" + fmtH(R.wakeStd) + "</td></tr></table>");
   attachTip(arc(R.idealBed, R.wakeMed, Rr - 22, GOOD, 0.95), "<span class='tt-h'>aligned window</span><table><tr><td class='tt-mut'>keep wake, bank</td><td>" + R.bestDurMed.toFixed(1) + " h</td></tr><tr><td class='tt-mut'>suggested bedtime</td><td>" + fmtH(R.idealBed) + "\u2013" + fmtH(R.idealBed + 0.5) + "</td></tr></table>");
   const T = (y, txt, col, size2) => { const t = el("text", { x: cx, y, "text-anchor": "middle", "font-size": size2, fill: col }, s); t.textContent = txt; };
   T(cy - 8, "actual", fg(), 15);
   T(cy + 12, "outer = you · inner = aligned", mut(), 11);
-  T(cy + 34, "outer: " + fmtH(R.bedMed) + "–" + fmtH(R.wakeMed), acc(), 11);
+  T(cy + 34, "outer: " + fmtH(R.bedMed) + "–" + fmtH(R.wakeMed), BLUE, 11);
   T(cy + 50, "inner: " + fmtH(R.idealBed) + "–" + fmtH(R.wakeMed), GOOD, 11);
 }
 
@@ -310,7 +311,7 @@ function tiles(R) {
   const win = Math.round((Date.parse(R.last) - Date.parse(R.first)) / DAY) + 1;
   const unworn = win - uniq;
   const T = [
-    ["Sessions analyzed", `${R.sessions} / ${uniq} nights`, `window ${R.first} → ${R.last} · ${unworn} unworn`],
+    ["Nights analyzed", String(R.sessions), `${uniq} distinct calendar start-dates — a couple of dates contain two sleep periods (a morning sleep plus a late bedtime the same day) · window ${R.first} → ${R.last} · ${unworn} unworn`],
     ["Median sleep", fmtH(R.durMed).slice(0, 2) + " h " + fmtH(R.durMed).slice(3) + " m", `only ${R.pctGe7}% of nights reach 7 h · ${R.pctLt6}% under 6 h`],
     ["Sleep onset", fmtH(R.bedMed), `10–90% ${fmtH(R.bedP10)}–${fmtH(R.bedP90)} · spread ±${fmtH(R.bedStd)}`],
     ["Wake time", fmtH(R.wakeMed), `10–90% ${fmtH(R.wakeP10)}–${fmtH(R.wakeP90)} · your stable anchor`],
