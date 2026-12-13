@@ -103,7 +103,7 @@ function analyze(ss) {
   r.bins = [];
   for (const [lo, hi] of [[4, 5.5], [5.5, 6.5], [6.5, 7.2], [7.2, 9]]) {
     const g = ss.filter((n) => n.score && n.dur >= lo && n.dur < hi);
-    if (g.length >= 3) r.bins.push({ x: (lo + hi) / 2, score: mean(g.map((n) => n.score)), n: g.length });
+    if (g.length >= 3) r.bins.push({ x: (lo + hi) / 2, lo: lo.toFixed(1).replace('.0',''), hi: hi.toFixed(1).replace('.0',''), score: mean(g.map((n) => n.score)), n: g.length });
   }
   r.dows = [];
   for (let d = 0; d < 7; d++) {
@@ -127,6 +127,49 @@ const acc = () => (cs.getPropertyValue("--accent").trim() || "#3972e6");
 const bd = () => (cs.getPropertyValue("--line").trim() || "#ddd");
 const GOOD = cs.getPropertyValue("--good").trim() || "#30a46c";
 const WARN = cs.getPropertyValue("--warn").trim() || "#e5484d";
+let TIP = null;
+function tipEl() {
+  if (!TIP) {
+    TIP = document.getElementById('sl-tip');
+    if (!TIP) { TIP = document.createElement('div'); TIP.id = 'sl-tip'; TIP.className = 'sl-tip'; document.body.appendChild(TIP); }
+    TIP.hidden = true;
+  }
+  return TIP;
+}
+function attachTip(node, html) {
+  const t = tipEl();
+  node.addEventListener('pointerenter', () => { t.innerHTML = html; t.hidden = false; });
+  node.addEventListener('pointermove', (e) => {
+    const pad = 14, w = t.offsetWidth, h = t.offsetHeight;
+    let x = e.clientX + pad, y = e.clientY + pad;
+    if (x + w > innerWidth - 8) x = e.clientX - w - pad;
+    if (y + h > innerHeight - 8) y = e.clientY - h - pad;
+    t.style.left = x + 'px'; t.style.top = y + 'px';
+  });
+  node.addEventListener('pointerleave', () => { t.hidden = true; });
+}
+const WD = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const hhmm = (h) => { const m = Math.round((h % 1) * 60); return Math.floor(h) + "h" + String(m).padStart(2, "0"); };
+function nightTip(n) {
+  const envH = (n.m1 - n.m0) / 3600;
+  const onset = hf(n.iv[0][0]), finalWake = hf(n.iv[n.iv.length - 1][1]);
+  const gaps = n.iv.length > 1 ? n.iv.length - 1 : 0;
+  const rows = [
+    ['<span class="tt-h">' + n.date + ' \u00b7 ' + WD[n.dow] + '</span>', ''],
+    ['asleep', hhmm(n.dur)],
+    ['in bed', fmtH(n.bedH) + '\u2013' + fmtH(n.wakeH) + ' (' + hhmm(envH) + ')'],
+    ['sleep on / wake', fmtH(onset) + ' / ' + fmtH(finalWake)],
+    ['awake gaps in bed', String(gaps)],
+  ];
+  if (n.score) rows.push(['sleep score', String(Math.round(n.score))]);
+  if (n.hrv) rows.push(['HRV \u00b7 RHR', n.hrv + ' ms' + (n.rhr ? ' \u00b7 ' + Math.round(n.rhr) + ' bpm' : '')]);
+  let html = '<table>';
+  for (const [a, b] of rows) {
+    if (b === '') html += '<tr><td colspan="2">' + a + '</td></tr>';
+    else html += '<tr><td class="tt-mut">' + a + '</td><td>' + b + '</td></tr>';
+  }
+  return html + '</table>';
+}
 function grid(s, x0, x1, y0, y1, vs, labels) {
   vs.forEach((v, i) => {
     const y = y0 + (y1 - y0) * (1 - v);
@@ -164,6 +207,7 @@ function chartTiming(ss) {
     }
     out.forEach((iv) => el("rect", { x: x + bw * 0.18, y: y0 + (y1 - y0) * iv[0], width: bw * 0.64, height: Math.max(1, (y1 - y0) * (iv[1] - iv[0])), fill: acc() }, s));
     if (i % 5 === 0) { const t = el("text", { x: x + bw / 2, y: H - 12, "text-anchor": "middle", "font-size": 10.5, fill: mut() }, s); t.textContent = n.date.slice(5); }
+    const hov = el("rect", { x: x, y: y0, width: bw, height: y1 - y0, fill: "transparent" }, s); attachTip(hov, nightTip(n));
   });
 }
 
@@ -179,6 +223,10 @@ function chartDur(ss, roll) {
   el("line", { x1: x0, x2: x1, y1: Y(7), y2: Y(7), stroke: GOOD, "stroke-dasharray": "4 4" }, s);
   el("path", { d: roll.map((v, i) => (i ? "L" : "M") + (x0 + i * bw + bw / 2) + "," + Y(v)).join(""), fill: "none", stroke: WARN, "stroke-width": 2 }, s);
   ss.forEach((n, i) => { if (i % 5 === 0) { const t = el("text", { x: x0 + i * bw + bw / 2, y: H - 12, "text-anchor": "middle", "font-size": 10.5, fill: mut() }, s); t.textContent = n.date.slice(5); } });
+  ss.forEach((n, i) => {
+    const hov = el("rect", { x: x0 + i * bw, y: y0, width: bw, height: y1 - y0, fill: "transparent" }, s);
+    attachTip(hov, nightTip(n) + '<div class="tt-mut" style="margin-top:4px">7-night average: ' + roll[i].toFixed(2) + ' h</div>');
+  });
 }
 
 function chartClock(R) {
@@ -189,15 +237,15 @@ function chartClock(R) {
   const arc = (h0, h1, r, col, op) => {
     const sweep = (((h1 - h0) % 24) + 24) % 24; h1 = h0 + sweep;
     const [ax, ay] = pt(h0, r), [bx, by] = pt(h1, r);
-    el("path", { d: `M${ax},${ay} A${r},${r} 0 ${sweep > 12 ? 1 : 0} 1 ${bx},${by}`, fill: "none", stroke: col, "stroke-width": 14, opacity: op, "stroke-linecap": "round" }, s);
+    return el("path", { d: `M${ax},${ay} A${r},${r} 0 ${sweep > 12 ? 1 : 0} 1 ${bx},${by}`, fill: "none", stroke: col, "stroke-width": 14, opacity: op, "stroke-linecap": "round" }, s);
   };
   for (let h = 0; h < 24; h += 3) {
     const [ax, ay] = pt(h, Rr + 12), [bx, by] = pt(h, Rr + 4);
     el("line", { x1: ax, y1: ay, x2: bx, y2: by, stroke: mut() }, s);
     const [tx, ty] = pt(h, Rr + 26); const t = el("text", { x: tx, y: ty + 4, "text-anchor": "middle", "font-size": 11, fill: mut() }, s); t.textContent = String(h).padStart(2, "0");
   }
-  arc(R.bedMed, R.wakeMed, Rr, acc(), 0.95);
-  arc(R.idealBed, R.wakeMed, Rr - 22, GOOD, 0.95);
+  attachTip(arc(R.bedMed, R.wakeMed, Rr, acc(), 0.95), "<span class='tt-h'>actual median window</span><table><tr><td class='tt-mut'>in bed</td><td>" + fmtH(R.bedMed) + "\u2013" + fmtH(R.wakeMed) + "</td></tr><tr><td class='tt-mut'>bedtime spread</td><td>\u00b1" + fmtH(R.bedStd) + "</td></tr><tr><td class='tt-mut'>wake spread</td><td>\u00b1" + fmtH(R.wakeStd) + "</td></tr></table>");
+  attachTip(arc(R.idealBed, R.wakeMed, Rr - 22, GOOD, 0.95), "<span class='tt-h'>aligned window</span><table><tr><td class='tt-mut'>keep wake, bank</td><td>" + R.bestDurMed.toFixed(1) + " h</td></tr><tr><td class='tt-mut'>suggested bedtime</td><td>" + fmtH(R.idealBed) + "\u2013" + fmtH(R.idealBed + 0.5) + "</td></tr></table>");
   const T = (y, txt, col, size2) => { const t = el("text", { x: cx, y, "text-anchor": "middle", "font-size": size2, fill: col }, s); t.textContent = txt; };
   T(cy - 8, "actual", fg(), 15);
   T(cy + 12, "outer = you · inner = aligned", mut(), 11);
@@ -225,10 +273,11 @@ function chartDow(R) {
   const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], order = [6, 0, 1, 2, 3, 4, 5], bw = (x1 - x0) / 7;
   order.forEach((d, i) => {
     const e = R.dows.find((x) => x.d === d); if (!e) return;
-    el("rect", { x: x0 + i * bw + bw * 0.2, y: Y(e.dur), width: bw * 0.6, height: Y(0) - Y(e.dur), fill: acc(), opacity: 0.9 }, s);
+    const bar = el("rect", { x: x0 + i * bw + bw * 0.2, y: Y(e.dur), width: bw * 0.6, height: Y(0) - Y(e.dur), fill: acc(), opacity: 0.9 }, s);
     const t = el("text", { x: x0 + i * bw + bw / 2, y: Y(e.dur) - 4, "text-anchor": "middle", "font-size": 11, fill: fg() }, s); t.textContent = e.dur.toFixed(1) + "h";
     const t2 = el("text", { x: x0 + i * bw + bw / 2, y: H - 24, "text-anchor": "middle", "font-size": 11, fill: mut() }, s); t2.textContent = names[d] + " (" + e.n + ")";
     const t3 = el("text", { x: x0 + i * bw + bw / 2, y: H - 10, "text-anchor": "middle", "font-size": 10, fill: mut() }, s); t3.textContent = "bed " + fmtH(e.bed);
+    attachTip(bar, "<span class='tt-h'>" + names[d] + "</span><table><tr><td class='tt-mut'>nights</td><td>" + e.n + "</td></tr><tr><td class='tt-mut'>median sleep</td><td>" + hhmm(e.dur) + "</td></tr><tr><td class='tt-mut'>median bedtime</td><td>" + fmtH(e.bed) + "</td></tr></table>");
   });
 }
 
@@ -246,6 +295,8 @@ function chartDose(R) {
   if (R.bins.length >= 2) el("path", { d: R.bins.map((p, i) => (i ? "L" : "M") + X(p.x) + "," + Y(p.score)).join(""), fill: "none", stroke: acc(), "stroke-width": 2.5 }, s);
   R.bins.forEach((p) => {
     el("circle", { cx: X(p.x), cy: Y(p.score), r: 5, fill: acc() }, s);
+    const hit = el("circle", { cx: X(p.x), cy: Y(p.score), r: 16, fill: "transparent" }, s);
+    attachTip(hit, "<span class='tt-h'>" + p.lo + "\u2013" + p.hi + " h of sleep</span><table><tr><td class='tt-mut'>nights</td><td>" + p.n + "</td></tr><tr><td class='tt-mut'>mean score</td><td>" + Math.round(p.score) + "</td></tr></table>");
     const t = el("text", { x: X(p.x), y: Y(p.score) - 12, "text-anchor": "middle", "font-size": 11, fill: fg() }, s); t.textContent = Math.round(p.score) + " (n=" + p.n + ")";
   });
   $("sl-dose-note").textContent =

@@ -31,3 +31,14 @@
   background: var(--surface); border-radius: 0 8px 8px 0;
 }
 .sl-note { font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.55; }
+.sl-tip {
+  position: fixed; z-index: 100; pointer-events: none;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px 11px; font-size: 12.5px; color: var(--text);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .12); white-space: nowrap;
+}
+.sl-tip table { border-collapse: collapse; }
+.sl-tip td { border: 0; padding: 1px 0; text-align: left; }
+.sl-tip td:last-child { padding-left: 14px; font-variant-numeric: tabular-nums; }
+.sl-tip .tt-h { font-weight: 700; margin-bottom: 4px; }
+.sl-tip .tt-mut { color: var(--muted); }
