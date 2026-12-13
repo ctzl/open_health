@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%230d9488'/%3E%3Ccircle cx='16' cy='16' r='6' fill='none' stroke='%23ffffff' stroke-width='4' opacity='.55'/%3E%3C/svg%3E" />
+  <title>open_oura — sleep history</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/sleep.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="top-main">
+        <div class="brand">
+          <span class="mark" aria-hidden="true"></span>
+          <span class="word">open_oura</span>
+          <span class="dna-sub">sleep history</span>
+        </div>
+        <div class="actions">
+          <select class="sl-ring-sel" id="sleep-ring-sel" aria-label="Ring"></select>
+        </div>
+      </div>
+      <nav class="subnav" aria-label="Sections">
+        <a href="/">Overview</a>
+        <a href="/sleep" class="on" aria-current="page">Sleep</a>
+        <a href="/dna">DNA</a>
+        <a href="/blood">Blood</a>
+        <a href="/ring">Ring health</a>
+        <a href="/logs">Logs</a>
+      </nav>
+    </header>
+
+    <p class="digest" id="sl-lede">
+      The long-view sleep analysis: night-by-night timing and duration, your chronotype and
+      sleep-midpoint trend, your own dose–response curve of duration vs. sleep score, and the
+      bedtime your data actually supports. Built from staged nights in the local database —
+      nothing leaves this machine.
+    </p>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Overview</h2>
+        <span class="sl-tag" id="sl-window" title="Computed from staged nights in this database.">computing…</span>
+      </div>
+      <div class="sl-tiles" id="sl-tiles"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Sleep timing — every night</h2></div>
+      <div id="sl-timing"></div>
+      <div class="sl-legend"><span class="slg slg-in"></span>in bed
+        <span class="slg slg-as"></span>asleep (gaps = awake) — same picture as the Oura “Sleep timing” graph</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Hours of sleep per night</h2></div>
+      <div id="sl-dur"></div>
+      <div class="sl-legend"><span class="slg slg-as"></span>asleep hours
+        <span class="slg slg-roll"></span>7-night average
+        <span class="slg slg-goal"></span>7 h guideline floor (NSF, 2015)</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Body clock — your rhythm vs. the aligned one</h2></div>
+      <div class="sl-clockrow">
+        <div id="sl-clock" class="sl-clockbox"></div>
+        <div class="sl-clocktext" id="sl-clocktext"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Week pattern</h2></div>
+      <div id="sl-dow"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>What sleep length does to your scores</h2></div>
+      <div id="sl-dose"></div>
+      <div class="sl-note" id="sl-dose-note"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Method</h2></div>
+      <p class="sl-note" id="sl-method">
+        Sessions are built from bedtime segments in this database (adjacent segments merged;
+        nights without wear are gaps, not zeros). Sleep intervals come from the staged
+        hypnogram (deep/light/REM/awake); session totals are cross-checked against the
+        engine's own sleep-minutes. Chronotype uses the sleep-midpoint median (the same basis
+        as Oura's Body Clock); “suggested bedtime” follows Oura's ideal-bedtime definition
+        (recent wake median − the duration your best-scored nights actually got). Medians of
+        bedtime, length and wake are per-variable and do not sum exactly — same as the Oura app.
+      </p>
+    </section>
+  </div>
+  <script src="/sleep.js"></script>
+</body>
+</html>

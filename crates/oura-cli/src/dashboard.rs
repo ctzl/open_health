@@ -43,6 +43,9 @@ const LOGS_CSS: &str = include_str!("../../../dashboard/web/logs.css");
 const RING_HTML: &str = include_str!("../../../dashboard/web/ring.html");
 const RING_JS: &str = include_str!("../../../dashboard/web/ring.js");
 const RING_CSS: &str = include_str!("../../../dashboard/web/ring.css");
+const SLEEP_HTML: &str = include_str!("../../../dashboard/web/sleep.html");
+const SLEEP_JS: &str = include_str!("../../../dashboard/web/sleep.js");
+const SLEEP_CSS: &str = include_str!("../../../dashboard/web/sleep.css");
 
 fn read_ring_key(path: Option<&Path>) -> Result<String> {
     let path = path.ok_or_else(|| anyhow!("dashboard was started without --key-file"))?;
@@ -1798,6 +1801,33 @@ async fn handle(
                 "200 OK",
                 "text/css; charset=utf-8",
                 &asset("blood.css", BLOOD_CSS),
+            )
+            .await
+        }
+        (_, "/sleep") | (_, "/sleep.html") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &asset("sleep.html", SLEEP_HTML),
+            )
+            .await
+        }
+        (_, "/sleep.js") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "text/javascript; charset=utf-8",
+                &asset("sleep.js", SLEEP_JS),
+            )
+            .await
+        }
+        (_, "/sleep.css") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "text/css; charset=utf-8",
+                &asset("sleep.css", SLEEP_CSS),
             )
             .await
         }
