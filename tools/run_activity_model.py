@@ -26,7 +26,7 @@ import torch
 
 from _common import read_profile, resolve_db, resolve_models_dir
 from activity_features import decoder_to_aad, unpack_real_step
-from epoch_time import build_epochs, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
 from event_cache import EventSource, UnitCache, _pred
 
 warnings.filterwarnings("ignore", message=".*searchsorted.*")
@@ -355,8 +355,9 @@ def run_full(args, db_path, model, units, src):
     """Cold path: read everything, run every day, commit the watermark. This is
     the reference the incremental path must match (test_event_cache.py)."""
     db = sqlite3.connect(str(db_path))
+    rel = clock_events_relation(db)
     rows = db.execute(
-        "SELECT ring_timestamp,tag,decoded_json,captured_unix FROM events "
+        f"SELECT ring_timestamp,tag,decoded_json,captured_unix FROM {rel} "
         "WHERE " + WHERE
         + (" AND serial = ?" if args.serial else "")
         + " ORDER BY captured_unix,id",

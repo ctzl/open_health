@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 from _common import read_profile as _read_profile_for, resolve_db, resolve_models_dir
-from epoch_time import build_epochs, is_dated, make_unix_s
+from epoch_time import build_epochs, clock_events_relation, is_dated, make_unix_s
 from nssa_inputs import TAG_BEDTIME, collect_nssa_inputs
 from ibi_correction import correct_ibis
 
@@ -64,12 +64,13 @@ def read_profile(db, serial=None):
 
 
 con = sqlite3.connect(str(DB))
+_rel = clock_events_relation(con)
 _where = "WHERE (decoded_json IS NOT NULL OR (tag = 65 AND LENGTH(body) >= 14))"
 _qparams = ()
 if SERIAL:
     _where += " AND serial = ?"
     _qparams = (SERIAL,)
-rows = con.execute("SELECT ring_timestamp, tag, COALESCE(decoded_json, '{}'), captured_unix, body FROM events "
+rows = con.execute(f"SELECT ring_timestamp, tag, COALESCE(decoded_json, '{{}}'), captured_unix, body FROM {_rel} "
                    + _where + " ORDER BY captured_unix, id", _qparams).fetchall()
 _epochs = build_epochs([r[:4] for r in rows])
 _unix_s = make_unix_s(_epochs)
@@ -202,8 +203,8 @@ def stage_bedtime(b_start, b_end, cu, demo):
     breath = breath_series(inputs)
     key = hashlib.sha256(json.dumps([CACHE_VERSION, SERIAL, demo, inputs], sort_keys=True).encode()).hexdigest()
     hit = cache()["nights"].get(key)
-    if hit is not None:
-        return (hit["t"], hit["s"], hit.get("a"), breath) if hit else None
+    if hit:  # truthy check: failures are cached as {}, which must not short-circuit
+        return (hit["t"], hit["s"], hit.get("a"), breath)
     try:
         ts, codes = stager().stage(inputs, demo)
     except (ValueError, RuntimeError):

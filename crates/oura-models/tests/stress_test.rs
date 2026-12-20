@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use oura_models::stress::{
     self, astd_event_detection, classify, fmt_local, iso_from_days, json_f64, py_round1,
-    AstdError, RingClock, ALLOWED_MERGE_GAP_MS, BIN_WIDTH_MS, MAX_WINDOW_DELTA_MS,
+    AstdError, ALLOWED_MERGE_GAP_MS, BIN_WIDTH_MS, MAX_WINDOW_DELTA_MS,
     MIN_WINDOW_DELTA_MS, TYPE_RESTORED, TYPE_STRESSED,
 };
 
@@ -358,80 +358,6 @@ fn the_validator_runs_before_the_int_cast() {
 }
 
 // ---------------------------------------------------------------------------
-// epoch_time.py mirror: ring deciseconds -> UTC
-// ---------------------------------------------------------------------------
-
-type Row = (i64, i64, Option<String>, i64);
-
-fn anchor(ds: i64, unix: i64, cu: i64) -> Row {
-    (ds, 0x42, Some(format!("{{\"unix_time\": {unix}}}")), cu)
-}
-
-#[test]
-fn ring_clock_interpolates_between_time_anchors() {
-    let clock = RingClock::from_rows(&[
-        anchor(1_000_000, 1_700_000_000, 1_700_000_000),
-        anchor(2_000_000, 1_700_000_100, 1_700_000_100),
-    ]);
-    // nearest anchor wins; the tie goes to the earlier one (epoch_time._nearest)
-    // 500000 deciseconds past the anchor = +50000 s
-    let u = clock.unix_s(1_500_000).unwrap();
-    assert!(near(u, 1_700_050_000.0), "got {u}");
-    assert!(near(clock.unix_s(1_000_000).unwrap(), 1_700_000_000.0));
-    assert!(near(clock.unix_s(2_000_000).unwrap(), 1_700_000_100.0));
-    // outside the anchor range the nearest anchor still extrapolates
-    assert!(near(clock.unix_s(999_990).unwrap(), 1_699_999_999.0));
-}
-
-#[test]
-fn ring_clock_falls_back_to_capture_time_without_anchors() {
-    let clock = RingClock::from_rows(&[
-        (1_000_000, 0x01, None, 1_700_000_000),
-        (1_000_100, 0x01, None, 1_700_000_010),
-    ]);
-    assert!(near(clock.unix_s(1_000_100).unwrap(), 1_700_000_010.0));
-    assert!(near(clock.unix_s(1_000_000).unwrap(), 1_700_000_000.0));
-}
-
-#[test]
-fn ring_clock_splits_boots_and_dates_each_separately() {
-    // A 1-day counter jump is far past the 6h reboot slack -> two epochs.
-    let clock = RingClock::from_rows(&[
-        anchor(1_000_000, 1_700_000_000, 1_700_000_000),
-        anchor(1_000_010, 1_700_000_001, 1_700_000_001),
-        anchor(5_000_000, 1_800_000_000, 1_800_000_000),
-    ]);
-    assert!(near(clock.unix_s(1_000_005).unwrap(), 1_700_000_000.5));
-    assert!(near(clock.unix_s(5_000_000).unwrap(), 1_800_000_000.0));
-}
-
-#[test]
-fn ring_clock_lost_time_between_reboots_is_undated() {
-    // Anchors 10 s of counter apart but 100000 s of wall time -> stalled.
-    let rows = [
-        anchor(1_000_000, 1_700_000_000, 1_700_000_000),
-        (1_000_050, 0x41, None, 1_700_050_000),
-        (1_000_080, 0x41, None, 1_700_080_000),
-        anchor(1_000_100, 1_700_100_000, 1_700_100_000),
-    ];
-    let clock = RingClock::from_rows(&rows);
-    // between two reboots the lost time cannot be attributed -> None
-    assert_eq!(clock.unix_s(1_000_060), None);
-    // before the first reboot: extrapolate from the early anchor
-    assert!(near(clock.unix_s(1_000_020).unwrap(), 1_700_000_002.0));
-    // at/after the last reboot: extrapolate back from the late anchor
-    assert!(near(clock.unix_s(1_000_090).unwrap(), 1_700_099_999.0));
-
-    // with no boot marker in the stalled bracket the oracle takes the late side
-    let clock = RingClock::from_rows(&rows[..1]
-        .iter()
-        .chain(rows[3..].iter())
-        .cloned()
-        .collect::<Vec<_>>());
-    assert!(near(clock.unix_s(1_000_020).unwrap(), 1_700_099_992.0));
-}
-
-// ---------------------------------------------------------------------------
 // calendar / formatting parity with the Python runner
 // ---------------------------------------------------------------------------
 
@@ -683,6 +609,12 @@ fn json_matches_python_oracle_live() {
     let want = String::from_utf8(ran.stdout).expect("utf8 stdout").trim().to_string();
     let got = out.json.trim();
     if got != want {
+        // Raw-text divergences (formatting, key sets) are invisible to the
+        // day fingerprints; dump both so a byte diff can localize them.
+        if let Ok(dir) = std::env::var("STRESS_DUMP_DIR") {
+            let _ = std::fs::write(format!("{dir}/rust.json"), &got);
+            let _ = std::fs::write(format!("{dir}/oracle.json"), &want);
+        }
         let (a, b) = (fingerprint_days(&out.results), fingerprint_golden(&serde_json::from_str::<serde_json::Value>(&want).unwrap()));
         let diff = first_difference(&a, &b);
         panic!(

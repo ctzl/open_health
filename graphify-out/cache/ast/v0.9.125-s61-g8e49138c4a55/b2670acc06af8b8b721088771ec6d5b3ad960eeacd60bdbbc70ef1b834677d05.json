@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_tools_ci_model_project_rb", "label": "ci_model_project.rb", "file_type": "code", "source_file": "tools/ci_model_project.rb", "source_location": "L1", "metadata": {"ruby_resolution_schema": 1}}], "edges": [], "raw_calls": []}

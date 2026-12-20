@@ -20,18 +20,18 @@ repository = "https://github.com/Th0rgal/open_health"
 [profile.release]
 lto = true
 strip = true
-
 [patch."https://github.com/Th0rgal/open_oura"]
-oura-store = { path = "vendor/oura-store" }
-# Use our pushed open_oura fork (Windows BLE scan fix, history cold-start fix)
-# instead of the pinned upstream rev. For local sibling development, temporarily
-# switch these back to { path = "../open_oura/crates/..." }.
-oura-protocol = { git = "https://github.com/ctzl/open_oura", rev = "ef001961506eb973500b462214af8a574712cd89" }
-oura-link = { git = "https://github.com/ctzl/open_oura", rev = "ef001961506eb973500b462214af8a574712cd89" }
+# Our open_oura fork (upstream/ef5d6c3 + Windows BLE, multi-ring, clock ports).
+# For local sibling development, temporarily switch these to
+# { path = "../open_oura/crates/..." }.
+oura-protocol = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
+oura-link = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
+oura-store = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
+oura-analysis = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
 
 [patch.crates-io]
-# Vendored torch-sys 0.26.0: libtch typedef `module` renamed to `tch_module`
-# because MSVC C++20 (required by torch >=2.10 headers) reserves `module` as a
-# contextual keyword. Build needs CXXFLAGS="/std:c++20" (see .cargo/config.toml)
-# and the repo venv on PATH (torch 2.13.0+cpu, matches tch =0.26.0).
+# Vendored torch-sys 0.26.0: libtch typedef `module` renamed to `tch_module` because
+# MSVC C++20 (required by torch >=2.10 headers) reserves `module` as a contextual
+# keyword. Build needs CXXFLAGS="/std:c++20" (see .cargo/config.toml) and the repo
+# venv on PATH (torch 2.13.0+cpu, matches tch =0.26.0).
 torch-sys = { path = "vendor/torch-sys" }

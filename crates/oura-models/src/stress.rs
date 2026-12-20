@@ -24,7 +24,7 @@
 //! mirroring `torch.tensor(..., dtype=torch.float32)` / `aten::to(_, 6)`.
 
 use anyhow::{bail, Context, Result};
-use rusqlite::Connection;
+use oura_summary::ring_time::RingClock;use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -160,12 +160,12 @@ pub fn estimate(args: &[String]) -> Result<StressOutput> {
 
     // Date the ring timestamps (epoch_time.build_epochs + make_unix_s).
     let db = resolve_db(args.db.as_deref(), &repo)?;
-    let clock = RingClock::from_db(&db, args.serial.as_deref())?;
+    let clock = load_ring_clock(&db, args.serial.as_deref())?;
 
     let mut days: BTreeMap<i64, Vec<(i64, f64)>> = BTreeMap::new();
     for (ts_ms, v) in &series {
         let ds = ts_ms.div_euclid(100);
-        let Some(u) = clock.unix_s(ds) else { continue };
+        let Some(u) = clock.unix_s_uncaptured(ds) else { continue };
         let day = trunc_to_i64(u).div_euclid(86_400);
         days.entry(day).or_default().push((*ts_ms, *v));
     }
@@ -197,8 +197,8 @@ pub fn estimate(args: &[String]) -> Result<StressOutput> {
                 for i in 0..out.types.len() {
                     let start_ms = base + out.starts_ms[i];
                     let end_ms = base + out.ends_ms[i];
-                    let u0 = clock.unix_s(start_ms.div_euclid(100));
-                    let u1 = clock.unix_s(end_ms.div_euclid(100));
+                    let u0 = clock.unix_s_uncaptured(start_ms.div_euclid(100));
+                    let u1 = clock.unix_s_uncaptured(end_ms.div_euclid(100));
                     events.push(Event {
                         stressed: out.types[i] == TYPE_STRESSED,
                         start_local: fmt_local(u0, args.tz),
@@ -706,217 +706,52 @@ fn merge_same_type(sorted: &[Ev]) -> Vec<Ev> {
 }
 
 // ---------------------------------------------------------------------------
-// Ring deciseconds -> UTC (tools/epoch_time.py, captured_unix-less path)
+// Ring deciseconds -> UTC. The dating is the shared clock in
+// `oura-summary::ring_time`, run on its captured-less path - the exact mode
+// `tools/run_stress_events.py` uses (`epoch_time.make_unix_s` with
+// `captured_unix=None`), including the None it returns for time lost between
+// ambiguous reboots. The rules and their test cases live with the shared type.
 // ---------------------------------------------------------------------------
 
-const EPOCH_RESET_SLACK_DS: i64 = 6 * 3600 * 10;
-const ANCHOR_AGREEMENT_S: f64 = 30.0 * 60.0;
-const ANCHOR_AGREEMENT_FRACTION: f64 = 0.02;
-
-#[derive(Clone, Debug)]
-struct Epoch {
-    min_ds: i64,
-    max_ds: i64,
-    fallback_unix: i64,
-    anchors: Vec<(i64, i64, usize)>, // (ring ds, unix, insertion index), sorted
-    boots: Vec<i64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bracket {
-    Consistent,
-    Stalled { before: (i64, i64), after: (i64, i64) },
-    Erratic,
-}
-
-/// Boot epochs + time anchors, built exactly like `epoch_time.build_epochs` over
-/// `(ring_timestamp, tag, decoded_json, captured_unix)` rows in
-/// `(captured_unix, id)` order.
-pub struct RingClock {
-    epochs: Vec<Epoch>,
-}
-
-impl RingClock {
-    pub fn from_rows(rows: &[(i64, i64, Option<String>, i64)]) -> RingClock {
-        let mut epochs: Vec<Epoch> = Vec::new();
-        let mut anchor_seq = 0usize;
-        for (ds, tag, json, cu) in rows {
-            match epochs.last_mut() {
-                // Rows stay in (captured_unix, id) order: thousands of rows share
-                // one capture second, and sorting them by ds would erase reboot
-                // jumps.
-                Some(e) if *ds >= e.max_ds - EPOCH_RESET_SLACK_DS => {
-                    if *ds >= e.max_ds {
-                        e.max_ds = *ds;
-                        e.fallback_unix = *cu;
-                    }
-                    e.min_ds = e.min_ds.min(*ds);
-                }
-                _ => epochs.push(Epoch {
-                    min_ds: *ds,
-                    max_ds: *ds,
-                    fallback_unix: *cu,
-                    anchors: Vec::new(),
-                    boots: Vec::new(),
-                }),
-            }
-            if *tag == 0x41 {
-                epochs.last_mut().unwrap().boots.push(*ds);
-            }
-            if *tag == 0x42 || *tag == 0x85 {
-                let Some(js) = json.as_deref() else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(js) else { continue };
-                let Some(unix) = value["unix_time"].as_i64() else { continue };
-                epochs.last_mut().unwrap().anchors.push((*ds, unix, anchor_seq));
-                anchor_seq += 1;
-            }
+/// The oracle builds its epochs from raw `events` rows (not the anchors view),
+/// in capture order; `from_events` then re-sorts by (captured, ds) exactly like
+/// `epoch_time.build_epochs`.
+fn load_ring_clock(db: &Path, serial: Option<&str>) -> Result<RingClock> {
+    let con = Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", db.display()))?;
+    let sql = format!(
+        "SELECT ring_timestamp, tag, COALESCE(decoded_json, '{{}}'), captured_unix FROM events \
+         WHERE captured_unix IS NOT NULL{} ORDER BY captured_unix, id",
+        if serial.is_some() {
+            " AND serial = ?1"
+        } else {
+            ""
         }
-        for e in epochs.iter_mut() {
-            e.anchors.sort(); // (ds, unix, insertion) — Python's tuple sort
-        }
-        RingClock { epochs }
-    }
-
-    pub fn from_db(db: &Path, serial: Option<&str>) -> Result<RingClock> {
-        let con = Connection::open_with_flags(
-            db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("open {}", db.display()))?;
-        let sql = format!(
-            "SELECT ring_timestamp, tag, decoded_json, captured_unix FROM events \
-             WHERE captured_unix IS NOT NULL{} ORDER BY captured_unix, id",
-            if serial.is_some() {
-                " AND serial = ?1"
-            } else {
-                ""
-            }
-        );
-        let mut stmt = con.prepare(&sql).context("read events for epoch dating")?;
-        let args: Vec<rusqlite::types::Value> = serial
-            .map(|s| vec![rusqlite::types::Value::Text(s.to_string())])
-            .unwrap_or_default();
-        let mut out: Vec<(i64, i64, Option<String>, i64)> = Vec::new();
-        {
-            let mut rows = stmt
-                .query_map(rusqlite::params_from_iter(args.iter()), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .context("query events")?;
-            while let Some(row) = rows.next() {
-                out.push(row.context("read event row")?);
-            }
-        }
-        Ok(RingClock::from_rows(&out))
-    }
-
-    /// `epoch_time._pick_epoch` with `captured_unix = None`: the boot whose ds
-    /// span is narrowest wins, first index on ties.
-    fn pick_epoch(&self, ds: i64) -> usize {
-        let candidates: Vec<usize> = (0..self.epochs.len())
-            .filter(|&i| {
-                let e = &self.epochs[i];
-                e.min_ds - EPOCH_RESET_SLACK_DS <= ds && ds <= e.max_ds + EPOCH_RESET_SLACK_DS
+    );
+    let mut stmt = con.prepare(&sql).context("read events for epoch dating")?;
+    let args: Vec<rusqlite::types::Value> = serial
+        .map(|s| vec![rusqlite::types::Value::Text(s.to_string())])
+        .unwrap_or_default();
+    let mut rows: Vec<(i64, u8, String, i64)> = Vec::new();
+    {
+        let mut query = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)? as u8,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
             })
-            .collect();
-        if candidates.is_empty() {
-            return self.epochs.len() - 1;
-        }
-        let mut best = candidates[0];
-        for &i in &candidates[1..] {
-            if (self.epochs[i].max_ds - self.epochs[i].min_ds)
-                < (self.epochs[best].max_ds - self.epochs[best].min_ds)
-            {
-                best = i;
-            }
-        }
-        best
-    }
-
-    /// `epoch_time._nearest`: ties resolve to the earliest insertion index.
-    fn nearest(anchors: &[(i64, i64, usize)], ds: i64) -> (i64, i64) {
-        let idx = anchors.partition_point(|a| a.0 < ds);
-        if idx == 0 {
-            return (anchors[0].0, anchors[0].1);
-        }
-        if idx >= anchors.len() {
-            let a = anchors[anchors.len() - 1];
-            return (a.0, a.1);
-        }
-        let (before, after) = (anchors[idx - 1], anchors[idx]);
-        if (ds - before.0, before.2) <= (after.0 - ds, after.2) {
-            (before.0, before.1)
-        } else {
-            (after.0, after.1)
+            .context("query events")?;
+        while let Some(row) = query.next() {
+            rows.push(row.context("read event row")?);
         }
     }
-
-    fn bracket(anchors: &[(i64, i64, usize)], ds: i64) -> Bracket {
-        let idx = anchors.partition_point(|a| a.0 < ds);
-        if idx == 0 || idx >= anchors.len() {
-            return Bracket::Consistent;
-        }
-        let (prev, nxt) = (anchors[idx - 1], anchors[idx]);
-        if nxt.0 == ds {
-            return Bracket::Consistent;
-        }
-        let wall_s = (nxt.1 - prev.1) as f64;
-        let counter_s = (nxt.0 - prev.0) as f64 / 10.0;
-        let tolerance = ANCHOR_AGREEMENT_S.max(counter_s * ANCHOR_AGREEMENT_FRACTION);
-        if wall_s < counter_s - tolerance {
-            Bracket::Erratic
-        } else if wall_s > counter_s + tolerance {
-            Bracket::Stalled {
-                before: (prev.0, prev.1),
-                after: (nxt.0, nxt.1),
-            }
-        } else {
-            Bracket::Consistent
-        }
-    }
-
-    /// `epoch_time.make_unix_s(epochs)(ds)` — `None` only for the
-    /// ambiguous-reboot-stall case, exactly like the oracle.
-    pub fn unix_s(&self, ds: i64) -> Option<f64> {
-        if self.epochs.is_empty() {
-            return None;
-        }
-        let e = &self.epochs[self.pick_epoch(ds)];
-        if !e.anchors.is_empty() {
-            let (anchor_ds, anchor_unix) = Self::nearest(&e.anchors, ds);
-            let predicted = anchor_unix as f64 + (ds - anchor_ds) as f64 / 10.0;
-            return match Self::bracket(&e.anchors, ds) {
-                // The oracle keeps the erratic prediction as-is (it never calls
-                // is_dated), so the day grouping sees it too.
-                Bracket::Erratic | Bracket::Consistent => Some(predicted),
-                Bracket::Stalled { before, after } => {
-                    let late = after.1 as f64 - (after.0 - ds) as f64 / 10.0;
-                    let early = before.1 as f64 + (ds - before.0) as f64 / 10.0;
-                    let boots: Vec<i64> = e
-                        .boots
-                        .iter()
-                        .copied()
-                        .filter(|b| *b > before.0 && *b <= after.0)
-                        .collect();
-                    if !boots.is_empty() {
-                        let first = *boots.iter().min().unwrap();
-                        let last = *boots.iter().max().unwrap();
-                        if first <= ds && ds < last {
-                            return None; // lost time cannot be assigned to one reboot
-                        }
-                        return Some(if ds >= last { late } else { early });
-                    }
-                    Some(late) // captured_unix is None in the oracle
-                }
-            };
-        }
-        Some(e.fallback_unix as f64 - (e.max_ds - ds) as f64 / 10.0)
-    }
+    Ok(RingClock::from_events(&rows))
 }
 
 // ---------------------------------------------------------------------------

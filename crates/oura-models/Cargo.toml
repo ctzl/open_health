@@ -11,6 +11,9 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+# Ring-clock dating is the shared implementation in oura-summary::ring_time;
+# stress runs it on the captured-less path exactly like tools/run_stress_events.py.
+oura-summary = { path = "../oura-summary" }
 # tch 0.26 targets libtorch 2.13 — the venv is pinned to torch==2.13.0+cpu to
 # match (repo convention: venv and tch pin in lockstep; tch 0.27 needs torch
 # 2.15, which has no cp310 wheel; 0.22/0.26 C++17 shims don't compile against
