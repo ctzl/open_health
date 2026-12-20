@@ -318,6 +318,28 @@ Ring 5 validation exposed malformed tail envelopes with near-`u32::MAX` timestam
 discarding those impossible records prevents a new poisoned cursor while preserving
 the surrounding valid events and terminal summary.
 
+## Shared database placement (desktop ↔ phone, LAN/SMB)
+
+Both the desktop and the phone can open *the same* `oura.db`, but nobody shares
+the file **open** — SQLite WAL over a network share is corruption-prone, and
+Android cannot mount SMB at all. The contract, implemented once per client:
+
+- **The share holds the authoritative copy.** Desktop: `--db` / `OURA_DB_FILE` /
+  `dashboard-settings.json` (the `/settings` page writes it) — one resolution
+  order in `oura-cli`'s `db_settings`, mirrored by `run-dashboard.ps1`.
+  Phone: `SmbDb` (`apps/android/…/store/`).
+- **Phone flow:** pull on app open (before the first read), push after a
+  successful ring sync. The push is never a raw file copy: the shared core's
+  `backup_database` (`VACUUM INTO`) produces a consistent single-file snapshot
+  — a WAL-mode `.db` alone is not one — and it is uploaded under a temp name,
+  then `File.rename(ReplaceIfExists)`d from the open handle, so the desktop
+  never observes a half-written database.
+- **Conflict rule: the server wins.** A push whose remote fingerprint
+  (size, mtime) moved since the phone's last pull is refused (`Outcome.Conflict`)
+  rather than overwriting. Losing unsynced local ring data is safe — the ring
+  still holds its events and the next sync re-reads them — while silently
+  trampling another client's published work is not.
+
 ## Notes from the decompiled official Android client
 
 These are observations about **Oura's own** Android app, kept because they explain why the
