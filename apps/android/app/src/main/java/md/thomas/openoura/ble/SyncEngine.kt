@@ -15,6 +15,7 @@ import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.store.DB
 import md.thomas.openoura.store.Prefs
 import md.thomas.openoura.store.RingKeyStore
+import md.thomas.openoura.store.SmbDb
 import md.thomas.openoura.store.isValidRingKey
 import md.thomas.openoura.store.secretFingerprint
 import uniffi.oura_core.BleWriter
@@ -196,6 +197,13 @@ class SyncEngine(private val context: Context) {
             return@coroutineScope null
         }
 
+        // Shared-database mode: start from the authoritative server copy so a
+        // desktop sync elsewhere is folded in before we add ring data to it.
+        if (SmbDb.configured(context)) {
+            onStatus("fetching shared database…")
+            log("sync", "shared-db pull: ${withContext(Dispatchers.IO) { SmbDb.pullIfStale(context) }}")
+        }
+
         // A multi-hour first sync must not die because the screen locked. Unlike iOS's
         // idle-timer trick this is a real CPU wake lock, so it also survives the app going
         // to the background alongside the foreground service WorkManager runs us on.
@@ -264,6 +272,12 @@ class SyncEngine(private val context: Context) {
                         "OK — serial=${report.serial} inserted=${report.inserted} " +
                             "events=${report.eventsSynced} cursor=${report.nextCursor}"
                     )
+                    if (SmbDb.configured(context)) {
+                        // Publish the updated store back to the share: a consistent
+                        // VACUUM INTO snapshot uploaded atomically (see SmbDb).
+                        onStatus("publishing shared database…")
+                        log("sync", "shared-db push: ${withContext(Dispatchers.IO) { SmbDb.pushAfterSync(context) }}")
+                    }
                     onStatus("synced — ${report.inserted} new events from ${report.serial}")
                     return@coroutineScope report
                 } catch (e: Throwable) {

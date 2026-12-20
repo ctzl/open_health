@@ -37,6 +37,7 @@ sealed interface Route {
     data object AllDays : Route
     data object Sync : Route
     data object Profile : Route
+    data object Settings : Route
     data object SleepDebt : Route
     data class Vital(val kind: VitalKind) : Route
 }
@@ -92,6 +93,7 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
             recentlySynced = ring.wasRecentlySynced(),
             onOpenSync = { route = Route.Sync },
             onOpenProfile = { route = Route.Profile },
+            onOpenSettings = { route = Route.Settings },
             onOpenDay = { day, sleep -> route = Route.DayReport(day, sleep) },
             onOpenAllDays = { route = Route.AllDays },
             onOpenSleepDebt = { route = Route.SleepDebt },
@@ -124,6 +126,8 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
             kind = r.kind,
             onBack = { route = Route.Home },
         )
+
+        Route.Settings -> SettingsScreen(onBack = { route = Route.Home })
 
         Route.Sync -> SyncScreen(
             ring = ring,

@@ -92,6 +92,25 @@ def repair_activity_empty_peaks(model):
     return model
 
 
+def _resolve_versions(names):
+    """Pin every family in NEWEST to the newest <family>_<version>.pt actually
+    present in notes/models — the same "newest per family" resolution the Rust
+    find_model() helpers use. A hardcoded list goes stale the day a firmware
+    ships a new model; the disk is the source of truth."""
+    import re as _re
+
+    resolved = []
+    for name in names:
+        fam = _re.sub(r"(_\d+)+$", "", name)
+        cands = []
+        for path in MODELS.glob(f"{fam}_*.pt"):
+            m = _re.fullmatch(rf"{fam}_((?:\d+_)+\d+)", path.stem)
+            if m:
+                cands.append((tuple(int(v) for v in m.group(1).split("_")), path.stem))
+        resolved.append(max(cands)[1] if cands else name)
+    return resolved
+
+
 def export_one(name):
     src = MODELS / f"{name}.pt"
     if not src.exists():
@@ -103,7 +122,7 @@ def export_one(name):
             # (TorchBridge.mm + NssaOps.c).
             import nssa_ops  # noqa: F401
         m = torch.jit.load(str(src), map_location="cpu").eval()
-        if name == "automatic_activity_detection_3_1_11":
+        if name.startswith("automatic_activity_detection_"):
             m = repair_activity_empty_peaks(m)
         dst = OUT / f"{name}.ptl"
         m._save_for_lite_interpreter(str(dst))
@@ -117,10 +136,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="*", metavar="MODEL", help="Model names; defaults to all newest versions")
     args = parser.parse_args()
-    names = args.models or NEWEST
-    unknown = set(names) - set(NEWEST)
+    names = args.models or list(NEWEST)
+    import re as _re
+    fams = {_re.sub(r"(_\d+)+$", "", n) for n in NEWEST}
+    unknown = [n for n in names if _re.sub(r"(_\d+)+$", "", n) not in fams]
     if unknown:
         parser.error(f"unknown models: {', '.join(sorted(unknown))}")
+    names = _resolve_versions(names)
     OUT.mkdir(parents=True, exist_ok=True)
     print(f"bytecode version: {torch._C._get_max_operator_version()} (torch {torch.__version__})")
     ok = fail = 0

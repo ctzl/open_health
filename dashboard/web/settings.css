@@ -1,0 +1,48 @@
+/* /settings — database location. Theme colors come from styles.css variables. */
+.st-current {
+  margin: 14px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #d7d7d7);
+  border-radius: 8px;
+  background: var(--card, #fafafa);
+}
+.st-label {
+  display: block;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.7;
+  margin-bottom: 4px;
+}
+.st-current code { word-break: break-all; }
+.st-choice { display: flex; gap: 18px; margin: 12px 0; }
+.st-radio { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+#st-pick { display: flex; flex-direction: column; gap: 8px; max-width: 720px; }
+#st-list, #st-path {
+  font: inherit;
+  font-family: ui-monospace, monospace;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #d7d7d7);
+  border-radius: 6px;
+  background: var(--foreground, #fff);
+  color: var(--text, inherit);
+}
+details summary { cursor: pointer; font-size: 13px; opacity: 0.8; }
+details #st-path { margin-top: 8px; width: 100%; box-sizing: border-box; }
+.st-actions { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+.st-btn {
+  font: inherit;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d7d7d7);
+  background: var(--foreground, #fff);
+  color: var(--text, inherit);
+  cursor: pointer;
+}
+.st-btn-primary {
+  background: var(--accent, #0d9488);
+  border-color: var(--accent, #0d9488);
+  color: #fff;
+}
+.st-msg { font-size: 13px; }
+.st-note { margin-top: 14px; max-width: 70ch; }

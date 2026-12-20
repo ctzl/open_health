@@ -47,6 +47,9 @@ const RING_CSS: &str = include_str!("../../../dashboard/web/ring.css");
 const SLEEP_HTML: &str = include_str!("../../../dashboard/web/sleep.html");
 const SLEEP_JS: &str = include_str!("../../../dashboard/web/sleep.js");
 const SLEEP_CSS: &str = include_str!("../../../dashboard/web/sleep.css");
+const SETTINGS_HTML: &str = include_str!("../../../dashboard/web/settings.html");
+const SETTINGS_JS: &str = include_str!("../../../dashboard/web/settings.js");
+const SETTINGS_CSS: &str = include_str!("../../../dashboard/web/settings.css");
 
 fn read_ring_key(path: Option<&Path>) -> Result<String> {
     let path = path.ok_or_else(|| anyhow!("dashboard was started without --key-file"))?;
@@ -1706,6 +1709,7 @@ async fn handle(
             | ("POST", "/api/live-hr")
             | ("POST", "/api/feature")
             | ("POST", "/api/ring-key")
+            | ("POST", "/api/settings")
             | ("GET", "/api/ring-key")
             | ("POST", "/api/dna/fetch")
             | ("POST", "/api/blood/import-dir")
@@ -1860,6 +1864,33 @@ async fn handle(
                 "200 OK",
                 "text/css; charset=utf-8",
                 &asset("sleep.css", SLEEP_CSS),
+            )
+            .await
+        }
+        (_, "/settings") | (_, "/settings.html") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &asset("settings.html", SETTINGS_HTML),
+            )
+            .await
+        }
+        (_, "/settings.js") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "text/javascript; charset=utf-8",
+                &asset("settings.js", SETTINGS_JS),
+            )
+            .await
+        }
+        (_, "/settings.css") => {
+            write_resp(
+                &mut sock,
+                "200 OK",
+                "text/css; charset=utf-8",
+                &asset("settings.css", SETTINGS_CSS),
             )
             .await
         }
@@ -2107,6 +2138,71 @@ async fn handle(
                 Ok(true) => json_resp(&mut sock, &json!({ "ok": true })).await,
                 Ok(false) => json_resp(&mut sock, &json!({ "ok": false, "error": format!("no ring registered with serial {serial}") })).await,
                 Err(e) => json_resp(&mut sock, &json!({ "ok": false, "error": e.to_string() })).await,
+            }
+        }
+        ("GET", "/api/settings") => {
+            // Where the database lives and which candidates the settings page can
+            // offer. Paths only — no health values cross this wire.
+            let saved = crate::db_settings::read_settings();
+            let discovered: Vec<Value> = crate::db_settings::discover_dbs()
+                .into_iter()
+                .map(|(label, path)| json!({ "label": label, "path": path }))
+                .collect();
+            json_resp(
+                &mut sock,
+                &json!({
+                    "current": db.display().to_string(),
+                    "saved": saved.db_path,
+                    "settings_file": crate::db_settings::settings_path().display().to_string(),
+                    "discovered": discovered,
+                }),
+            )
+            .await
+        }
+        ("POST", "/api/settings") => {
+            let req =
+                serde_json::from_str::<Value>(body.trim_end_matches('\0')).unwrap_or(Value::Null);
+            let want = req["path"].as_str().unwrap_or("").trim().to_string();
+            let settings = if want.is_empty() {
+                // "use the defaults" — drop the saved override.
+                crate::db_settings::DbSettings { db_path: None }
+            } else {
+                let p = Path::new(&want);
+                if p.extension().and_then(|e| e.to_str()) != Some("db") &&
+                    p.extension().and_then(|e| e.to_str()) != Some("DB")
+                {
+                    return json_resp(
+                        &mut sock,
+                        &json!({ "ok": false, "error": "the path must point at a .db file" }),
+                    )
+                    .await;
+                }
+                if !p.exists() {
+                    return json_resp(
+                        &mut sock,
+                        &json!({ "ok": false, "error": "no such file — pick one from the list, or sync a ring to it first" }),
+                    )
+                    .await;
+                }
+                crate::db_settings::DbSettings { db_path: Some(want.clone()) }
+            };
+            match crate::db_settings::write_settings(&settings) {
+                Ok(()) => json_resp(
+                    &mut sock,
+                    &json!({
+                        "ok": true,
+                        "path": settings.db_path,
+                        // The running server keeps its open database; the new
+                        // location takes effect on the next launch.
+                        "restart_required": true,
+                    }),
+                )
+                .await,
+                Err(e) => json_resp(
+                    &mut sock,
+                    &json!({ "ok": false, "error": e.to_string() }),
+                )
+                .await,
             }
         }
         ("GET", "/api/summary") => {

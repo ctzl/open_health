@@ -80,3 +80,9 @@ tools/oura_tokens.txt
 
 # graphify knowledge-graph artifacts
 .graphify/
+
+# Machine-local database-location config written by the /settings page.
+dashboard-settings.json
+
+# notes/ is a local junction to the sibling open_oura/notes (model files, schemas).
+/notes/

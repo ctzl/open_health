@@ -36,6 +36,7 @@ fun RootScreen(
     recentlySynced: Boolean,
     onOpenSync: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenDay: (String, Boolean) -> Unit,
     onOpenAllDays: () -> Unit,
     onOpenSleepDebt: () -> Unit,
@@ -58,6 +59,7 @@ fun RootScreen(
                 recentlySynced = recentlySynced,
                 onOpenSync = onOpenSync,
                 onOpenProfile = onOpenProfile,
+                onOpenSettings = onOpenSettings,
             )
         }
 
@@ -169,6 +171,7 @@ private fun Header(
     recentlySynced: Boolean,
     onOpenSync: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val colors = Obs.colors
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -186,6 +189,14 @@ private fun Header(
             Text(
                 "profile",
                 modifier = Modifier.clickable(onClick = onOpenProfile),
+                fontFamily = Obs.mono,
+                fontSize = 12.sp,
+                color = colors.ink2,
+            )
+            Spacer(Modifier.width(14.dp))
+            Text(
+                "settings",
+                modifier = Modifier.clickable(onClick = onOpenSettings),
                 fontFamily = Obs.mono,
                 fontSize = 12.sp,
                 color = colors.ink2,

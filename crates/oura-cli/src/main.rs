@@ -15,6 +15,7 @@ use oura_store::storage::Store;
 mod activity_model;
 mod blood;
 mod dashboard;
+mod db_settings;
 mod dna;
 mod game;
 #[cfg(feature = "appimage")]
@@ -92,9 +93,11 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 25)]
     scan_timeout: u64,
 
-    /// SQLite database path.
-    #[arg(long, global = true, env = "OURA_DB_FILE", default_value = "oura.db")]
-    db: PathBuf,
+    /// SQLite database path. Unset resolves from OURA_DB_FILE, then
+    /// dashboard-settings.json (the /settings page writes it), then the
+    /// historical default locations — see db_settings.
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
 
     /// 16-byte app-auth key as hex (file contents). Required for auth-gated ops.
     #[arg(long, global = true, env = "OURA_KEY_FILE")]
@@ -430,7 +433,7 @@ fn fmt_unix(ts: i64) -> String {
 }
 
 fn cmd_rings(cli: &Cli) -> Result<()> {
-    let store = Store::open(&cli.db)?;
+    let store = Store::open(cli.db())?;
     let rings = store.list_rings()?;
     if rings.is_empty() {
         println!("No rings registered yet — pair or sync one first.");
@@ -451,7 +454,7 @@ fn cmd_rings(cli: &Cli) -> Result<()> {
 }
 
 fn cmd_ring_name(cli: &Cli, serial: &str, name: &str, note: Option<&str>) -> Result<()> {
-    let store = Store::open(&cli.db)?;
+    let store = Store::open(cli.db())?;
     let serial = resolve_serial_in(&store, serial)?;
     if !store.rename_ring(&serial, name, note)? {
         return Err(anyhow!("ring {serial} is not registered"));
@@ -599,6 +602,15 @@ async fn maybe_auth(client: &OuraClient<BleTransport>, key: &Option<[u8; 16]>) -
     }
 }
 
+impl Cli {
+    /// The resolved database path. main() resolves `db` (flag > env > settings
+    /// file > defaults) and replaces the field before dispatch, so call sites
+    /// can keep using this accessor.
+    fn db(&self) -> &Path {
+        self.db.as_deref().unwrap_or(Path::new("oura.db"))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -611,6 +623,9 @@ async fn main() -> Result<()> {
         .init();
 
     let mut cli = Cli::parse();
+    // One place decides where the database lives (flag > env > settings page >
+    // historical defaults); everything downstream just uses cli.db.
+    cli.db = Some(db_settings::resolve_db(cli.db.as_deref()));
     let uses_ring = matches!(
         cli.command,
         Command::Pair
@@ -626,7 +641,7 @@ async fn main() -> Result<()> {
             | Command::FeatureMode { .. }
     );
     if cli.key_file.is_none() && (uses_ring || matches!(cli.command, Command::Dashboard { .. })) {
-        cli.key_file = discover_key(&cli.db)?;
+        cli.key_file = discover_key(cli.db())?;
     }
     // Saved-data commands never need an auth key, even when one is configured.
     let key = if uses_ring {
@@ -673,7 +688,7 @@ async fn main() -> Result<()> {
             out,
         ),
         Command::Redecode => {
-            let store = Store::open(&cli.db)?;
+            let store = Store::open(cli.db())?;
             let (decoded, total) = store.redecode()?;
             println!("Re-decoded {decoded}/{total} stored events.");
             Ok(())
@@ -731,7 +746,7 @@ async fn main() -> Result<()> {
             let server = dashboard::serve(
                 bind_port,
                 *lan,
-                cli.db.clone(),
+                cli.db().to_path_buf(),
                 *tz_offset,
                 cli.name.clone(),
                 cli.key_file.clone(),
@@ -782,7 +797,7 @@ async fn main() -> Result<()> {
             let bind_port = find_available_port(*port);
             let server = dashboard::serve(
                 bind_port,
-                cli.db.clone(),
+                cli.db().to_path_buf(),
                 *tz_offset,
                 cli.name.clone(),
                 cli.key_file.clone(),
@@ -948,7 +963,7 @@ fn cmd_sessions(cli: &Cli, tz_offset: f64, threshold: f64, json: bool) -> Result
         Path::new("tools/run_activity_model.py"),
         "the activity runner (run `oura sessions` from inside the open_health checkout)",
     )?;
-    let db = pyrunner::resolve_db(&cli.db)?;
+    let db = pyrunner::resolve_db(cli.db())?;
 
     #[cfg(feature = "torch")]
     {
@@ -991,7 +1006,7 @@ fn cmd_sessions(cli: &Cli, tz_offset: f64, threshold: f64, json: bool) -> Result
 fn cmd_sleep_score(cli: &Cli, tz_offset: f64, csv: Option<PathBuf>, json: bool) -> Result<()> {
     let root =
         pyrunner::require_repo_root(Path::new("tools/score_sleep.py"), "tools/score_sleep.py")?;
-    let db = pyrunner::resolve_db(&cli.db)?;
+    let db = pyrunner::resolve_db(cli.db())?;
 
     use std::process::Command as Proc;
     let python = pyrunner::venv_python(&root);
@@ -1027,7 +1042,7 @@ fn cmd_readiness_score(cli: &Cli, tz_offset: f64, json: bool) -> Result<()> {
         Path::new("tools/score_readiness.py"),
         "tools/score_readiness.py",
     )?;
-    let db = pyrunner::resolve_db(&cli.db)?;
+    let db = pyrunner::resolve_db(cli.db())?;
 
     use std::process::Command as Proc;
     let python = pyrunner::venv_python(&root);
@@ -1136,7 +1151,7 @@ async fn cmd_pair(cli: &Cli) -> Result<()> {
     let out = cli
         .key_file
         .clone()
-        .unwrap_or_else(|| cli.db.with_file_name(format!("oura-{serial}.key")));
+        .unwrap_or_else(|| cli.db().with_file_name(format!("oura-{serial}.key")));
 
     // Persist the key before installing it, so a crash mid-pair never loses the
     // only copy of a key that may already be live on the ring.
@@ -1302,7 +1317,7 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
     let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
     let info = client.firmware().await.ok();
 
-    let store = Store::open(&cli.db)?;
+    let store = Store::open(cli.db())?;
     store.upsert_device(&serial, None, info.as_ref())?;
 
     let cursor = store.cursor(&serial)?;
@@ -1359,7 +1374,7 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
             }
         }
         if !modes.is_empty() {
-            oura_summary::write_feature_modes(&cli.db, modes);
+            oura_summary::write_feature_modes(cli.db(), modes);
         }
     }
 
@@ -1383,7 +1398,7 @@ async fn cmd_latest(cli: &Cli, key: &Option<[u8; 16]>) -> Result<()> {
     let client = connect(cli).await?;
     maybe_auth(&client, key).await?;
     let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
-    let store = open_store_or_warn(&cli.db);
+    let store = open_store_or_warn(cli.db());
 
     use oura_protocol::protocol::feature;
     for (label, id) in [
@@ -1425,7 +1440,7 @@ async fn cmd_live_hr(cli: &Cli, key: &Option<[u8; 16]>, seconds: u64, raw: bool)
     let client = connect(cli).await?;
     maybe_auth(&client, key).await?;
     let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
-    let store = open_store_or_warn(&cli.db);
+    let store = open_store_or_warn(cli.db());
 
     println!("Streaming live heart rate for {seconds}s (Ctrl-C to stop early)...");
     let mut count = 0u32;
@@ -1838,7 +1853,7 @@ async fn rdata_sweep(client: &OuraClient<BleTransport>) -> Result<()> {
 }
 
 async fn cmd_events(cli: &Cli) -> Result<()> {
-    let store = Store::open(&cli.db)?;
+    let store = Store::open(cli.db())?;
     let serials = store.device_serials()?;
     if serials.is_empty() {
         println!("No events stored yet. Run `oura sync --key-file <key>` first.");
@@ -1933,7 +1948,7 @@ fn cmd_research_export(
             .map(|id| Stream::from_id(id).ok_or_else(|| anyhow!("unknown stream {id:?}")))
             .collect::<Result<_>>()?,
     };
-    let serial = serial.map(|s| resolve_serial(&cli.db, s)).transpose()?;
+    let serial = serial.map(|s| resolve_serial(cli.db(), s)).transpose()?;
     let req = rx::Request {
         start_unix: parse_local_time(start, tz)?,
         end_unix: parse_local_time(end, tz)?,
@@ -1941,7 +1956,7 @@ fn cmd_research_export(
         tz_offset_hours: tz,
         serial,
     };
-    let export = rx::build(&cli.db, &req)?;
+    let export = rx::build(cli.db(), &req)?;
     if out.extension().is_some_and(|e| e == "zip") {
         std::fs::write(out, rx::to_zip(&export, &rx::bundle_name(req.start_unix, tz))?)?;
     } else {

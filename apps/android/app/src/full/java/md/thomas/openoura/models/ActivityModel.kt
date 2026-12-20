@@ -25,7 +25,11 @@ import kotlin.math.roundToLong
  */
 object ActivityModel {
 
-    private const val AAD_MODEL = "automatic_activity_detection_3_1_11"
+    // Pinned to the newest decrypted model actually shipped in assets/ — the
+    // same "newest per family" rule oura-models' find_model applies on desktop.
+    // tools/export_mobile.py resolves versions from the model directory, so
+    // regenerate the .ptl set first if a firmware shipped a newer model.
+    private const val AAD_MODEL = "automatic_activity_detection_3_1_15"
     private const val STEP_MODEL = "steps_motion_decoder_2_0_0"
 
     private val BEHAVIOR = mapOf(

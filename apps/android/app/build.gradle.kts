@@ -121,6 +121,9 @@ android {
 }
 
 dependencies {
+    // LAN/SMB shared database (docs/clients.md). slf4j-android routes smbj logs.
+    implementation("com.hierynomus:smbj:0.14.0")
+    implementation("org.slf4j:slf4j-android:1.7.36")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

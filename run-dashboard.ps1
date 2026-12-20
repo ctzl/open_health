@@ -7,6 +7,11 @@
 #   .\run-dashboard.ps1 -Lan         # also reachable from other LAN devices
 #   .\run-dashboard.ps1 -Build       # rebuild the binary first
 #   .\run-dashboard.ps1 -Port 8095   # alternate port
+#   .\run-dashboard.ps1 -Db <path>   # override the database for this run
+#
+# The database location itself (including a LAN/SMB share such as
+# Y:\Oura\oura.db) is configured on the dashboard's /settings page and
+# persisted to dashboard-settings.json; -Db only overrides a single run.
 #
 # Blood lab PDFs (per-profile dirs <serial>\*.pdf + blood.db) are served from
 # ~\Documents\official\health by default; override with -BloodDir.
@@ -15,13 +20,25 @@ param(
     [switch]$Build,
     [switch]$Lan,
     [int]$Port = 8090,
-    [string]$BloodDir = (Join-Path $HOME 'Documents\official\health')
+    [string]$BloodDir = (Join-Path $HOME 'Documents\official\health'),
+    [string]$Db = ''   # override the database location for this run
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repo    = $PSScriptRoot
-$db      = Join-Path (Split-Path $repo -Parent) 'open_oura\oura.db'
+# Database resolution mirrors the CLI (see crates/oura-cli/src/db_settings.rs):
+# -Db flag > dashboard-settings.json (written by the dashboard's /settings page,
+# e.g. a LAN/SMB share) > the historical sibling-checkout default.
+$defaultDb = Join-Path (Split-Path $repo -Parent) 'open_oura\oura.db'
+$settingsFile = Join-Path $repo 'dashboard-settings.json'
+$savedDb = if (Test-Path $settingsFile) {
+    try { (Get-Content $settingsFile -Raw | ConvertFrom-Json).db_path } catch { $null }
+} else { $null }
+$dbArgs = @()
+if ($Db)            { $db = $Db;          $dbArgs = @('--db', $Db) }
+elseif ($savedDb)   { $db = $savedDb }
+else                { $db = $defaultDb;   $dbArgs = @('--db', $db) }
 $keyFile = Join-Path (Split-Path $repo -Parent) 'open_oura\key.hex'
 $exe     = Join-Path $repo 'target\release\oura.exe'
 
@@ -35,7 +52,7 @@ $features = @()
 if (Test-Path $venvPy) { $features = @('--features', 'torch') }
 
 # --- sanity checks -----------------------------------------------------------
-if (-not (Test-Path $db))      { Write-Error "database not found: $db";      exit 1 }
+if (-not (Test-Path $db))      { Write-Error "database not found: $db (pick a location on the dashboard's /settings page, pass -Db, or sync a ring first)"; exit 1 }
 if (-not (Test-Path $keyFile)) { Write-Error "auth key not found: $keyFile"; exit 1 }
 
 if ($Build) {
@@ -100,7 +117,7 @@ Write-Host "log: $log"
 # (exit 1, no panic). The ForEach already handles ErrorRecords, so pin Continue.
 $ErrorActionPreference = 'Continue'
 $esc = [char]27
-& $exe dashboard --db $db --key-file $keyFile --tz-offset $tzOffset --port $Port @bloodArgs @lanArgs 2>&1 |
+& $exe dashboard @dbArgs --key-file $keyFile --tz-offset $tzOffset --port $Port @bloodArgs @lanArgs 2>&1 |
     ForEach-Object {
         $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
         Write-Output $line

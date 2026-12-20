@@ -24,10 +24,10 @@ strip = true
 # Our open_oura fork (upstream/ef5d6c3 + Windows BLE, multi-ring, clock ports).
 # For local sibling development, temporarily switch these to
 # { path = "../open_oura/crates/..." }.
-oura-protocol = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
-oura-link = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
-oura-store = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
-oura-analysis = { git = "https://github.com/ctzl/open_oura", rev = "10ee03d3b4b8014c29393cfceaa071ce6a5f5df8" }
+oura-protocol = { path = "../open_oura/crates/oura-protocol" }
+oura-link = { path = "../open_oura/crates/oura-link" }
+oura-store = { path = "../open_oura/crates/oura-store" }
+oura-analysis = { path = "../open_oura/crates/oura-analysis" }
 
 [patch.crates-io]
 # Vendored torch-sys 0.26.0: libtch typedef `module` renamed to `tch_module` because

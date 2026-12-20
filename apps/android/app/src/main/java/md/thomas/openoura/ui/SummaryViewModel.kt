@@ -15,6 +15,7 @@ import md.thomas.openoura.data.Summary
 import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.health.HealthExport
 import md.thomas.openoura.models.ModelPipeline
+import md.thomas.openoura.store.SmbDb
 import md.thomas.openoura.store.SummaryCache
 
 /**
@@ -41,7 +42,13 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         summary = SummaryCache.load(app)
-        reload()
+        // With the LAN/SMB share enabled, the authoritative database lives on the
+        // server (SmbDb): fetch it before the first read. No-op when disabled,
+        // and the pull runs on IO — the cache-rendered UI appears meanwhile.
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { SmbDb.pullIfStale(app) }
+            reload()
+        }
     }
 
     fun reload() {
