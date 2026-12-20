@@ -147,6 +147,7 @@ private fun describe(o: SmbDb.Outcome): String = when (o) {
     is SmbDb.Outcome.Skipped -> "skipped: ${o.why}"
     is SmbDb.Outcome.Pulled -> "pulled ${(o.bytes + 512) / 1024} KiB"
     is SmbDb.Outcome.Pushed -> "pushed ${(o.bytes + 512) / 1024} KiB"
+    is SmbDb.Outcome.Conflict -> "conflict: ${o.why}"
     is SmbDb.Outcome.Failed -> "failed: ${o.error}"
 }
 

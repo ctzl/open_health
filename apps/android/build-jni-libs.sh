@@ -60,14 +60,22 @@ done
 # (uniffi_oura_core_fn_*) when stripped, so the jniLibs above stay small.
 echo "==> generating Kotlin bindings"
 ( cd "$REPO" && CARGO_PROFILE_RELEASE_STRIP=none cargo build -p oura-core --release )
+# The host dylib's name is platform-specific: .so on Linux, .dll on Windows.
+HOSTLIB="$REPO/target/release/liboura_core.so"
+[ -f "$HOSTLIB" ] || HOSTLIB="$REPO/target/release/oura_core.dll"
+# uniffi-bindgen is a native Windows binary on MSYS hosts and cannot read /c/... paths.
+HOSTLIB_WIN="$HOSTLIB"
+command -v cygpath >/dev/null 2>&1 && HOSTLIB_WIN="$(cygpath -w "$HOSTLIB")"
+OUTDIR_WIN="$HERE/generated"
+command -v cygpath >/dev/null 2>&1 && OUTDIR_WIN="$(cygpath -w "$HERE/generated")"
 rm -rf "$HERE/generated/uniffi"
 mkdir -p "$HERE/generated"
 ( cd "$REPO" && ./target/release/uniffi-bindgen generate \
     --library \
     --language kotlin \
     --no-format \
-    --out-dir "$HERE/generated" \
-    "$REPO/target/release/liboura_core.so" )
+    --out-dir "$OUTDIR_WIN" \
+    "$HOSTLIB_WIN" )
 [ -f "$HERE/generated/uniffi/oura_core/oura_core.kt" ] || {
     echo "bindgen wrote nothing — is the host lib stripped?" >&2; exit 1; }
 

@@ -322,12 +322,15 @@ pub struct PairReport {
 pub enum SyncError {
     #[error("{0}")]
     Failed(String),
-    #[error("storage operation {operation}: {message} (sqlite={code}, extended={extended_code}, checkpoint={checkpoint})")]
+    #[error("storage operation {operation}: {detail} (sqlite={code}, extended={extended_code}, checkpoint={checkpoint})")]
     Storage {
         operation: String,
         code: i32,
         extended_code: i32,
-        message: String,
+        // Named `detail`, not `message`: UniFFI turns struct fields into Kotlin
+        // properties on a Throwable subclass, and `message` collides with
+        // Throwable.message (Kotlin rejects the generated binding).
+        detail: String,
         retryable: bool,
         checkpoint: u32,
     },
@@ -348,7 +351,7 @@ fn storage_failure(operation: &str, error: oura_store::error::Error, checkpoint:
         operation: operation.into(),
         code,
         extended_code,
-        message: error.to_string(),
+        detail: error.to_string(),
         retryable: code == 5 || code == 6,
         checkpoint,
     }
