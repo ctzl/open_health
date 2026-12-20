@@ -47,6 +47,24 @@ Of the ~26 newest-version models, most are blocked on a signal we can't get:
 
 (The full per-model matrix lives in the local-only `notes/model-usage-map.md`.)
 
+## Dashboard run lifecycle
+
+A successful dashboard sync warms every cached ring summary, and each rebuild
+runs the full model chain — minutes-long, core-saturating work. With more than
+one ring those chains used to overlap and each took roughly double the time
+(two ~90 s "background recompute" entries a second apart for one sync).
+`build_summary` (`crates/oura-cli/src/dashboard.rs`) now holds a process-wide
+gate: **one model chain at a time**, every caller funnelling through it (cold
+load, background rebuild, post-sync warm). Serialized, the total wall time is
+about the same and the machine stays usable.
+
+The activity ring (`/logs`) is the operator's view of this pipeline, so every
+terminal outcome must be an entry: `sync started` → `sync finished in Ns
+(<ring>)` (success, with the sync output as details) or `sync failed after Ns
+(<ring>)`. A merge of the bounded-sync-retry rewrite silently dropped the
+success entry — a green sync then looked like a hang from the logs page. If
+you touch `run_sync`, keep both terminal lines.
+
 ## Notes
 - All runners read `oura.db` by default and resolve model weights from
   `notes/models/`, the sibling `../open_oura/notes/models/`, or

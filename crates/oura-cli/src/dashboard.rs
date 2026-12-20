@@ -891,10 +891,24 @@ fn merge_sleep_fallback(python: Option<Value>, signals: Option<Value>) -> Option
     Some(Value::Array(merged))
 }
 
+/// One model chain at a time. A build is minutes-long and saturates the
+/// cores: two rings' chains running at once each take ~2x as long (observed
+/// as parallel 90 s "background recompute" pairs after one sync), while
+/// serialized they finish in about the same total wall time. Every caller —
+/// cold load, background rebuild, post-sync warm — funnels through
+/// `build_summary`, so the gate lives here, at the single chokepoint.
+fn model_build_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// `build_summary` for the web dashboard. Built with `--features torch` it runs
 /// cva/activity/illness/stress in-process (RustRunner, per-model Python
 /// fallback); otherwise it shells out to Python as before.
 fn build_summary(db: &Path, tz: f64, serial: Option<&str>) -> Result<Value> {
+    let _chain = model_build_gate()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     #[cfg(feature = "torch")]
     let runner: &dyn ModelRunner = if std::env::var_os("OURA_DASHBOARD_PYTHON").is_some() {
         &PythonRunner
@@ -3086,7 +3100,7 @@ fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Res
     let mut last = String::from("sync failed");
     let mut last_outcome = SyncFailure::Failed;
     for attempt in 0..SYNC_MAX_ATTEMPTS {
-        let started = std::time::Instant::now();
+        let attempt_started = std::time::Instant::now();
         let mut c = Command::new(&exe);
         c.arg("--db").arg(db);
         target_args(&mut c, name, serial);
@@ -3113,7 +3127,7 @@ fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Res
             match child.try_wait() {
                 Ok(Some(st)) => break Some(st),
                 Ok(None) => {
-                    if started.elapsed() >= Duration::from_secs(SYNC_ATTEMPT_TIMEOUT_SECS) {
+                    if attempt_started.elapsed() >= Duration::from_secs(SYNC_ATTEMPT_TIMEOUT_SECS) {
                         timed_out = true;
                         break None;
                     }
@@ -3144,11 +3158,23 @@ fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Res
             classify_sync_failure(&stderr_text)
         };
         last_outcome = outcome;
-        let elapsed = started.elapsed();
+        let elapsed = attempt_started.elapsed();
         log_sync_diagnostic(attempt, outcome, elapsed, &stderr_text);
 
         if outcome == SyncFailure::Success {
             CONSECUTIVE_WEDGED.store(0, Ordering::Relaxed);
+            // The sync-child bounded-retry rewrite dropped this entry; the /logs
+            // page then showed "sync started" and silence for a healthy sync.
+            // Restore the completion line (total across retries, as before).
+            log_activity(
+                "sync",
+                "ok",
+                &format!(
+                    "sync finished in {}s ({target})\n{}",
+                    started.elapsed().as_secs_f64().round(),
+                    clip(&stdout_text, 4000),
+                ),
+            );
             return Ok(stdout_text.lines().last().unwrap_or("synced").trim().to_string());
         }
 
