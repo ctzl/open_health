@@ -572,7 +572,10 @@ object SmbDb {
                             pos += n
                         }
                     }
-                    remote.rename(nm, true)
+                    // NB: rename target must be the full path under the share —
+                    // a bare name resolves to the share ROOT, where no client's
+                    // applyJournals listing would ever find it.
+                    remote.rename("$prefix$nm", true)
                 }
                 val sent = jrn.length()
                 jrn.delete()
