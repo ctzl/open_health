@@ -11,10 +11,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import md.thomas.openoura.core.Core
+import md.thomas.openoura.data.EventStore
 import md.thomas.openoura.data.Summary
 import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.health.HealthExport
 import md.thomas.openoura.models.ModelPipeline
+import kotlinx.coroutines.sync.withLock
+import md.thomas.openoura.store.DB
 import md.thomas.openoura.store.SmbDb
 import md.thomas.openoura.store.SummaryCache
 
@@ -39,6 +42,8 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
 
     private var generation = 0
     private var job: Job? = null
+    /** max(events.id) the RUNNING pass was started against (see reload). */
+    private var activeInputs: Long? = null
 
     init {
         summary = SummaryCache.load(app)
@@ -46,13 +51,33 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
         // server (SmbDb): fetch it before the first read. No-op when disabled,
         // and the pull runs on IO — the cache-rendered UI appears meanwhile.
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { SmbDb.pullIfStale(app) }
+            withContext(Dispatchers.IO) {
+                md.thomas.openoura.DbGate.lock.withLock { SmbDb.pullIfStale(app) }
+            }
             reload()
         }
     }
 
+    /** Recompute the summary + models — DE-BOUNCED BY IDENTITY, not by time.
+     *  A failed sync retry, a background sync, or an open-screen recomposition
+     *  calls this again; restarting a model pass that is already running on the
+     *  very same data cancel-then-restart-loops the report forever (observed:
+     *  passes died at model boundaries, the summary never finished updating).
+     *  Same inputs + a live pass = ignore the re-trigger; changed inputs or no
+     *  live pass = restart. */
     fun reload() {
         val app = getApplication<Application>()
+        val inputs = try {
+            EventStore.Windowed(DB.readPath(app)).use { it.maxRowKey()?.first }
+        } catch (_: Exception) {
+            null
+        }
+        if (inputs != null && inputs == activeInputs && job?.isActive == true) {
+            log("models",
+                "reload skipped — a model pass is already running on this exact data")
+            return
+        }
+        activeInputs = inputs
         generation += 1
         val mine = generation
         job?.cancel()

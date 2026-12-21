@@ -278,12 +278,12 @@ object SmbDb {
     }
 
     /** Run before any local database read (app start) or a ring sync. IO-thread only. */
-    fun pullIfStale(context: Context): Outcome = pull(context)
+    fun pullIfStale(context: Context, onProgress: (String) -> Unit = {}): Outcome = pull(context, onProgress)
 
     /** Manual pull from the settings screen. */
-    fun pullManual(context: Context): Outcome = pull(context)
+    fun pullManual(context: Context, onProgress: (String) -> Unit = {}): Outcome = pull(context, onProgress)
 
-    private fun pull(context: Context): Outcome {
+    private fun pull(context: Context, onProgress: (String) -> Unit): Outcome {
         val cfg = config(context) ?: return Outcome.Disabled
         var client: SMBClient? = null
         return try {
@@ -294,12 +294,20 @@ object SmbDb {
             val stored = Prefs.of(context).getString(PREF_SERVER_FP, null)
             val local = DB.file(context)
             if (stored == fp && local.exists()) {
+                // Base is current — but other clients may have published JOURNALS
+                // (delta files) on top of it since our last pull. Journals are
+                // always applied, base current or not.
+                applyJournals(disk, cfg, local, context)
                 log("smb", "pull: up to date (${info.size / 1024} KiB)")
                 return Outcome.Skipped("up to date")
             }
             val tmp = File(context.filesDir, DB.FILE + ".smb-tmp")
             var wire = 0L
             var delta = false
+            // Live transfer reporting (the UI shows exactly what the network
+            // meter should show — and stays honest while no bytes move).
+            val tNet = System.nanoTime()
+            var lastEmit = 0L
 
             // Incremental attempt: the remote manifest must describe the
             // CURRENT remote bytes AND our local manifest must describe our
@@ -312,6 +320,7 @@ object SmbDb {
                 ?.takeIf { it.fp == localFp(local) }
             if (rm != null && lm != null) {
                 try {
+                    onProgress("updating from the share (changed blocks only)…")
                     val ranges = deltaRanges(lm, rm)
                     disk.openFile(
                         cfg.file,
@@ -339,6 +348,8 @@ object SmbDb {
                                         out.write(buf, 0, n)
                                         off += n
                                         wire += n
+                                        netProgress(onProgress, tNet, lastEmit, wire, rm.size, "downloading")
+                                        lastEmit = System.nanoTime()
                                     }
                                     cursor = end
                                 }
@@ -357,6 +368,7 @@ object SmbDb {
                 }
             }
             if (!delta) {
+                onProgress("downloading the full database…")
                 tmp.outputStream().use { out ->
                     disk.openFile(
                         cfg.file,
@@ -373,6 +385,8 @@ object SmbDb {
                             if (n <= 0) break
                             out.write(buf, 0, n)
                             pos += n
+                            netProgress(onProgress, tNet, lastEmit, pos, info.size, "downloading")
+                            lastEmit = System.nanoTime()
                         }
                     }
                 }
@@ -408,6 +422,14 @@ object SmbDb {
                 SyncManifest(localFp(local), rm.size, rm.hashes)
             } else computeManifest(local)
             own?.let { saveLocalManifest(local, it) }
+            // Journals carry what other clients published on top of the base;
+            // apply them after the base is settled, then re-hash so the next
+            // delta pull starts from truth about our actual bytes.
+            if (applyJournals(disk, cfg, local, context) > 0) {
+                computeManifest(local)?.let { m ->
+                    saveLocalManifest(local, SyncManifest(localFp(local), m.size, m.hashes))
+                }
+            }
             log(
                 "smb",
                 if (delta) "pull: delta ${wire / 1024} KiB of ${info.size / 1024} KiB file (fp $fp)"
@@ -422,14 +444,158 @@ object SmbDb {
         }
     }
 
+    // Throttled one-line transfer status: bytes moved over the wire, pace,
+    // and (when the total is known) how far along we are. Emitted at most
+    // every 2 s so the UI is legible and the callback stays cheap.
+    private fun netProgress(
+        onProgress: (String) -> Unit,
+        t0: Long,
+        lastEmit: Long,
+        done: Long,
+        total: Long,
+        verb: String,
+    ) {
+        val now = System.nanoTime()
+        if (now - lastEmit < 2_000_000_000L) return
+        val secs = ((now - t0) / 1_000_000_000.0).coerceAtLeast(0.2)
+        val mbps = done / 1_048_576.0 / secs
+        val line = if (total > 0) {
+            "%s %d of %d MB (%d%%) · %.1f MB/s".format(
+                verb, done / 1_048_576, total / 1_048_576,
+                (done * 100 / total).coerceAtMost(100L), mbps,
+            )
+        } else {
+            "%s %d MB · %.1f MB/s".format(verb, done / 1_048_576, mbps)
+        }
+        onProgress(line)
+    }
+
+    // ---- journals: apply deltas other clients published over the base -----
+    //
+    // Files are named delta-<serial>-<endCursor>.db. Applying one is a local
+    // ATTACH + INSERT OR IGNORE (id-preserving, content-unique, cursor-
+    // forward-only) in the shared core, so replay is always safe: applying a
+    // journal twice, or out of order, or after a base pull that already
+    // folded it in, changes nothing new. A failed journal is not fatal — the
+    // base pull already succeeded, and journals retry on the next pull.
+    private fun applyJournals(disk: DiskShare, cfg: Config, local: File, context: Context): Long {
+        var rows = 0L
+        try {
+            val dir = cfg.file.substringBeforeLast('/', "")
+            val listing = disk.list(if (dir.isEmpty()) "*" else dir)
+            val prefix = if (dir.isEmpty()) "" else "$dir/"
+            for (entry in listing) {
+                val nm = entry.fileName
+                if (!nm.startsWith("delta-") || !nm.endsWith(".db")) continue
+                val tmp = File(context.cacheDir, "delta-apply.db")
+                tmp.delete()
+                disk.openFile(
+                    "$prefix$nm",
+                    EnumSet.of(AccessMask.FILE_READ_DATA),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null,
+                ).use { remote ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(CHUNK)
+                        var pos = 0L
+                        while (true) {
+                            val n = remote.read(buf, pos)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            pos += n
+                        }
+                    }
+                }
+                rows += uniffi.oura_core.applyJournal(
+                    local.absolutePath, tmp.absolutePath,
+                ).toLong()
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            log("smb", "journal apply failed (will retry next pull): ${e.javaClass.simpleName}: ${e.message}")
+        }
+        if (rows > 0) log("smb", "journal: applied $rows rows onto the local store")
+        return rows
+    }
+
     /** Run after a SUCCESSFUL ring sync: snapshot + upload (server-authoritative flow). */
-    fun pushAfterSync(context: Context): Outcome {
+    fun pushAfterSync(context: Context, onProgress: (String) -> Unit = {}): Outcome {
         val cfg = config(context) ?: return Outcome.Disabled
         val local = DB.file(context)
         if (!local.exists()) return Outcome.Skipped("no local database")
+
+        // Journal-first publish (docs/clients.md): routine syncs add thousands
+        // of rows to a ~1 GB base — uploading the base again is both absurd on
+        // this network (sustained TX dies at ~100 MB) and unnecessary. A
+        // delta-<serial>-<end>.db journal carries exactly what is new, is
+        // applied idempotently by every client, and never touches the base,
+        // so it needs no conflict guard. If no serial is known yet, fall back
+        // to the whole-file path below — it stays as the rebase/fallback.
+        val serial = Prefs.of(context).getString(Prefs.RING_SERIAL, null)?.trim()
+        val lastPush = Prefs.of(context).getLong(Prefs.DB_LAST_PUSH_UNIX, 0L)
+        if (!serial.isNullOrEmpty() && lastPush > 0L) {
+            var jclient: SMBClient? = null
+            try {
+                onProgress("building delta journal…")
+                val jrn = File(context.cacheDir, "journal-out.db")
+                jrn.delete()
+                val info = uniffi.oura_core.createJournal(
+                    local.absolutePath, jrn.absolutePath, serial, lastPush.toULong(),
+                )
+                if (info.rows == 0UL) {
+                    log("smb", "push: nothing new since last publish")
+                    return Outcome.Skipped("nothing new")
+                }
+                onProgress("uploading ${info.rows} new rows (${jrn.length() / 1024} KiB)…")
+                val nm = "delta-$serial-${info.lastCapture}.db"
+                val dir = cfg.file.substringBeforeLast('/', "")
+                val prefix = if (dir.isEmpty()) "" else "$dir/"
+                jclient = newClient()
+                val disk = openShare(jclient, cfg)
+                disk.openFile(
+                    "$prefix$nm.upload",
+                    EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+                    null,
+                    emptySet(),
+                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                    null,
+                ).use { remote ->
+                    jrn.inputStream().use { ins ->
+                        val buf = ByteArray(CHUNK)
+                        var pos = 0L
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            remote.write(buf, pos, 0, n)
+                            pos += n
+                        }
+                    }
+                    remote.rename(nm, true)
+                }
+                val sent = jrn.length()
+                jrn.delete()
+                // Everything captured up to now is now on the share; the next
+                // journal starts here. DbGate guarantees nothing was inserting
+                // while we built and shipped this one.
+                Prefs.of(context).edit()
+                    .putLong(Prefs.DB_LAST_PUSH_UNIX, System.currentTimeMillis() / 1000)
+                    .apply()
+                log("smb", "push: journal $nm (${info.rows} rows, ${sent / 1024} KiB)")
+                return Outcome.Pushed(sent)
+            } catch (e: Exception) {
+                log("smb", "journal push failed: ${e.javaClass.simpleName}: ${e.message} — falling back to whole-file")
+                // deliberately fall through to the whole-file path
+            } finally {
+                runCatching { jclient?.close() }
+            }
+        }
+
         var client: SMBClient? = null
         return try {
             // A consistent single-file snapshot of the WAL-mode store (shared core).
+            onProgress("building a consistent snapshot (local work — no network yet)…")
             val snap = File(context.cacheDir, "oura-push.db")
             snap.delete()
             uniffi.oura_core.backupDatabase(local.absolutePath, snap.absolutePath)
@@ -451,7 +617,11 @@ object SmbDb {
 
             // Upload under a temp name, then rename over the target from the open
             // handle (ReplaceIfExists): the desktop never sees a half-written file.
-            val uploadName = cfg.file + ".upload"
+            // The name is UNIQUE per attempt (docs/clients.md): a fixed ".upload"
+            // name gets owned by one SMB session and then every later push —
+            // here or on the desktop — fails with a sharing violation until that
+            // session dies (observed twice: 101 MB of orphaned upload bytes).
+            val uploadName = "${cfg.file}.upload-${System.nanoTime().toString(36)}"
             val targetName = cfg.file.substringAfterLast('/')
             var uploaded = 0L
             snap.inputStream().use { ins ->
@@ -465,11 +635,17 @@ object SmbDb {
                 ).use { remote ->
                     val buf = ByteArray(CHUNK)
                     var pos = 0L
+                    val tUp = System.nanoTime()
+                    var lastUp = 0L
+                    val total = snap.length()
+                    onProgress("uploading 0 of ${total / 1_048_576} MB…")
                     while (true) {
                         val n = ins.read(buf)
                         if (n <= 0) break
                         remote.write(buf, pos, 0, n)
                         pos += n
+                        netProgress(onProgress, tUp, lastUp, pos, total, "uploading")
+                        lastUp = System.nanoTime()
                     }
                     uploaded = pos
                     remote.rename(targetName, true)
@@ -496,6 +672,10 @@ object SmbDb {
             }
             snap.delete()
             Prefs.of(context).edit().putString(PREF_SERVER_FP, newFp).apply()
+            // A whole-file publish carries EVERYTHING — journals resume from now.
+            Prefs.of(context).edit()
+                .putLong(Prefs.DB_LAST_PUSH_UNIX, System.currentTimeMillis() / 1000)
+                .apply()
             log("smb", "push: uploaded ${uploaded / 1024} KiB (fp $newFp)")
             Outcome.Pushed(uploaded)
         } catch (e: Exception) {

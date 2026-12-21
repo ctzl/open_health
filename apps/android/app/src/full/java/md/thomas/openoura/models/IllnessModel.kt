@@ -5,6 +5,7 @@ import md.thomas.openoura.data.EventStore
 import md.thomas.openoura.data.IllnessBiomarker
 import md.thomas.openoura.data.IllnessResult
 import md.thomas.openoura.data.Profile
+import md.thomas.openoura.diag.Diagnostics.log
 import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.cos
@@ -49,6 +50,7 @@ object IllnessModel {
         store: EventStore.Windowed,
         clock: EventStore.RingClock,
     ): Outcome {
+        val tRun = System.currentTimeMillis()
         val modelPath = ModelAssets.path(context, MODEL)
             ?: return Outcome(null, "illness model file missing from the app assets")
 
@@ -63,8 +65,20 @@ object IllnessModel {
         val sed = HashMap<Int, Double>()
         val rest = HashMap<Int, Double>()
 
-        // Streamed tag-filtered pass: constant memory regardless of history length.
-        store.stream(listOf(0x44, 0x60, 0x71, 0x5D, 0x46, 0x69, 0x75, 0x76, 0x50)) { events ->
+        // BOUNDED WINDOW, derived from captured_unix (wall time): the model's own
+        // horizon is 30 wake-days, so rows for sleeps starting >45 days back cannot
+        // affect its output at all — and a row's capture always follows the real
+        // time it records, so every in-horizon sleep lies entirely above this cut.
+        // (ring_timestamp would be the wrong axis: it is a per-boot counter.)
+        val sinceId = store.maxRowKey()?.first?.let { maxCu ->
+            store.minIdSince(maxCu - (DAY * 45).toLong())
+        }
+        log(
+            "models",
+            if (sinceId != null) "illness: streaming signal tags from id $sinceId"
+            else "illness: streaming signal tags (full history)",
+        )
+        store.stream(listOf(0x44, 0x60, 0x71, 0x5D, 0x46, 0x69, 0x75, 0x76, 0x50), sinceId = sinceId) { events ->
         for (e in events) {
             when {
                 e.tag in IBI_TAGS -> {
@@ -125,19 +139,29 @@ object IllnessModel {
         }
         }
 
+        // The per-window scans below are binary searches, so the signal arrays
+        // must be time-sorted. Rows arrive in insertion order, which is NOT
+        // chronological — one sort per array here (~0.2 s) replaces a full
+        // linear scan per window in the hot loop (the 100M-iteration cost).
+        sortByTime(ibiT, listOf(ibiV))
+        sortByTime(hrvT, listOf(hrvR, hrvH))
+        sortByTime(tempT, listOf(tempV))
+
         // ── per wake-day nightly biometrics (longest sleep wins) ──────────────
+        log("models", "illness: signals gathered in ${System.currentTimeMillis() - tRun}ms " +
+            "(${windows.size} windows) — biometrics+tensors")
         val perDay = HashMap<Int, Nightly>()
         for ((start, end) in windows) {
             val dur = end - start
             if (dur < 3600) continue
             val wakeDay = ((end + tz) / DAY).toInt()
             val hIdx = indicesInRange(hrvT, start, end)
-            if (hIdx.size < 3) continue
+            if (hIdx.count() < 3) continue
             val rmssd = median(hIdx.map { hrvR[it] })
             val hrs = hIdx.map { hrvH[it] }.filter { it.isFinite() }
             if (hrs.size < 3) continue
             val iIdx = indicesInRange(ibiT, start, end)
-            val breath = if (iIdx.size > 200) {
+            val breath = if (iIdx.count() > 200) {
                 respiratoryRate(iIdx.map { ibiT[it] }, iIdx.map { ibiV[it] })
             } else {
                 Double.NaN
@@ -218,8 +242,10 @@ object IllnessModel {
             c.copyInto(series, k * N_DAYS)
         }
 
+        log("models", "illness: tensors built in ${System.currentTimeMillis() - tRun}ms — inference")
         val out = TorchBridge.illness(modelPath, series, scalars)
             ?: return Outcome(null, "illness inference failed")
+        log("models", "illness: inference returned in ${System.currentTimeMillis() - tRun}ms total")
 
         val score = out[0].toDouble()
         val decision = out[1].roundToInt()
@@ -309,7 +335,7 @@ object IllnessModel {
         val rr = ArrayList<Double>()
         var i = 0
         while (i + win <= x.size) {
-            dominantFreq(x.copyOfRange(i, i + win))?.let { rr.add(it * 60.0) }
+            dominantFreq(x, i, win)?.let { rr.add(it * 60.0) }
             i += hop
         }
         return if (rr.size >= 3) median(rr) else Double.NaN
@@ -346,37 +372,109 @@ object IllnessModel {
     }
 
     /** Dominant frequency in [RESP_LO, RESP_HI] via a direct DFT scan; null if no clear peak. */
-    private fun dominantFreq(seg: DoubleArray): Double? {
-        val m = seg.average()
-        val s = DoubleArray(seg.size) {
-            (seg[it] - m) * (0.5 - 0.5 * cos(2 * Math.PI * it / (seg.size - 1)))
-        }
+    // The DFT's trig arguments depend only on (bin, k) — never on the hop —
+    // so the whole frequency grid, Hann window and sin/cos tables are built
+    // once per window length. dominantFreq is called ~400k times per model
+    // run; this is what turns minutes of Math.sin/cos into a multiply-add
+    // scan, bit-identically (same summation order and arguments as before).
+    private class DftTables(
+        val freqs: DoubleArray,
+        val hann: DoubleArray,
+        val cosT: Array<DoubleArray>,
+        val sinT: Array<DoubleArray>,
+    )
+
+    private var dftCache: Pair<Int, DftTables>? = null
+    private var dftScratch: DoubleArray = DoubleArray(0)
+
+    private fun dftTables(len: Int): DftTables {
+        dftCache?.let { if (it.first == len) return it.second }
         val freqs = ArrayList<Double>()
-        val powers = ArrayList<Double>()
-        var f = RESP_LO
+        var f = RESP_LO // same accumulation as the original loop (same rounding)
         while (f <= RESP_HI) {
-            var re = 0.0
-            var im = 0.0
-            for (k in s.indices) {
-                val a = 2 * Math.PI * f * k / FS
-                re += s[k] * cos(a)
-                im -= s[k] * sin(a)
-            }
             freqs.add(f)
-            powers.add(re * re + im * im)
             f += 0.005
         }
-        val maxP = powers.maxOrNull() ?: return null
-        val mi = powers.indexOf(maxP)
+        val hann = DoubleArray(len) { 0.5 - 0.5 * cos(2 * Math.PI * it / (len - 1)) }
+        val cosT = Array(freqs.size) { b ->
+            DoubleArray(len) { k -> cos(2 * Math.PI * freqs[b] * k / FS) }
+        }
+        val sinT = Array(freqs.size) { b ->
+            DoubleArray(len) { k -> sin(2 * Math.PI * freqs[b] * k / FS) }
+        }
+        dftScratch = DoubleArray(len)
+        return DftTables(freqs.toDoubleArray(), hann, cosT, sinT).also {
+            dftCache = len to it
+        }
+    }
+
+    private fun dominantFreq(seg: DoubleArray, off: Int, len: Int): Double? {
+        val t = dftTables(len)
+        var m = 0.0
+        for (k in 0 until len) m += seg[off + k]
+        m /= len
+        val s = dftScratch
+        for (k in 0 until len) s[k] = (seg[off + k] - m) * t.hann[k]
+        val powers = ArrayList<Double>(t.freqs.size)
+        var maxP = -Double.MAX_VALUE
+        var mi = -1
+        for (b in t.freqs.indices) {
+            var re = 0.0
+            var im = 0.0
+            val cs = t.cosT[b]
+            val sn = t.sinT[b]
+            for (k in 0 until len) {
+                re += s[k] * cs[k]
+                im -= s[k] * sn[k]
+            }
+            val p = re * re + im * im
+            powers.add(p)
+            if (p > maxP) { // first occurrence of the max, as indexOf(maxOrNull) did
+                maxP = p
+                mi = b
+            }
+        }
         if (maxP < 4.0 * median(powers)) return null // require a real peak
-        return freqs[mi]
+        return t.freqs[mi]
     }
 
     private fun sinc(x: Double): Double = if (x == 0.0) 1.0 else sin(Math.PI * x) / (Math.PI * x)
 
     // ── helpers ───────────────────────────────────────────────────────────────
-    private fun indicesInRange(ts: List<Double>, lo: Double, hi: Double): List<Int> =
-        ts.indices.filter { ts[it] in lo..hi }
+    private fun indicesInRange(ts: List<Double>, lo: Double, hi: Double): IntRange {
+        // Binary bounds on a time-sorted array (see sortByTime at the gather end);
+        // returns the closed [lo,hi] slice as a half-open index range.
+        var a = 0
+        var b = ts.size
+        while (a < b) {
+            val m = (a + b) ushr 1
+            if (ts[m] < lo) a = m + 1 else b = m
+        }
+        val from = a
+        a = from
+        b = ts.size
+        while (a < b) {
+            val m = (a + b) ushr 1
+            if (ts[m] <= hi) a = m + 1 else b = m
+        }
+        return from until a
+    }
+
+    /** Sort [keys] ascending, permuting each column in [cols] identically. */
+    private fun sortByTime(keys: ArrayList<Double>, cols: List<ArrayList<Double>>) {
+        val n = keys.size
+        if (n < 2) {
+            keys.sort()
+            return
+        }
+        val idx = Array(n) { it }
+        java.util.Arrays.sort(idx, compareBy { keys[it] })
+        for (col in cols) {
+            val src = ArrayList(col)
+            for (i in 0 until n) col[i] = src[idx[i]]
+        }
+        keys.sort()
+    }
 
     internal fun median(a: List<Double>): Double {
         if (a.isEmpty()) return Double.NaN

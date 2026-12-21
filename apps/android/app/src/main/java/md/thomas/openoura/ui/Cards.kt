@@ -209,7 +209,13 @@ fun CardioCard(cardio: Cardio?, fitness: Fitness?, modifier: Modifier = Modifier
     Column(modifier.fillMaxWidth().obsCard(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Rule("cardiovascular")
         if (cardio?.vascularAge == null) {
-            EmptyNote("Cardiovascular age needs the on-device model build.")
+            EmptyNote(
+                if (md.thomas.openoura.models.ModelPipeline.AVAILABLE) {
+                    "Vascular age is not computed yet — the on-device model fills it after each sync pass."
+                } else {
+                    "Cardiovascular age needs the on-device model build."
+                }
+            )
         } else {
             val delta = cardio.chronologicalAge?.let { cardio.vascularAge!! - it }
             ObsStat("vascular age", "%.1f".format(cardio.vascularAge), accent = colors.ink)

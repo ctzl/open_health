@@ -12,6 +12,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.system.measureTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
 
 /**
  * The slow part: run the on-device torch models and fold their results into the summary.
@@ -26,6 +27,15 @@ object ModelPipeline {
     const val AVAILABLE = true
 
     suspend fun run(
+        context: Context,
+        base: Summary,
+        previous: Summary?,
+        progress: (String) -> Unit,
+    ): Summary? = md.thomas.openoura.DbGate.lock.withLock {
+        runLocked(context, base, previous, progress)
+    }
+
+    private suspend fun runLocked(
         context: Context,
         base: Summary,
         previous: Summary?,
@@ -194,14 +204,24 @@ object ModelPipeline {
         }
 
         coroutineContext.ensureActive()
-        val rCva = if (skippedAll) CvaModel.Outcome(null, null) else CvaModel.run(
-            context,
-            sex = profile?.sex ?: "M",
-            age = profile?.age ?: 30.0,
-            heightM = profile?.heightM ?: 1.78,
-            weightKg = profile?.weightKg ?: 75.0,
-            ringSize = profile?.ringSize ?: 10.0,
-        )
+        // (This segment was the pipeline's silent gap: instrumented so the
+        // slow model is a measurement, not a guess.)
+        val rCva = if (skippedAll) CvaModel.Outcome(null, null) else {
+            progress("cardiovascular age model…")
+            var out: CvaModel.Outcome? = null
+            val tCva = measureTimeMillis {
+                out = CvaModel.run(
+                    context,
+                    sex = profile?.sex ?: "M",
+                    age = profile?.age ?: 30.0,
+                    heightM = profile?.heightM ?: 1.78,
+                    weightKg = profile?.weightKg ?: 75.0,
+                    ringSize = profile?.ringSize ?: 10.0,
+                )
+            }
+            log("models", "cva done in ${tCva}ms")
+            out!!
+        }
         cva = rCva.result
         cvaErr = rCva.error
 

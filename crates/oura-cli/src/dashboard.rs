@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -3113,6 +3113,14 @@ const WEDGED_RESTART_THRESHOLD: usize = 3;
 /// Consecutive wedged sync outcomes, used to trigger the opt-in self-restart.
 static CONSECUTIVE_WEDGED: AtomicUsize = AtomicUsize::new(0);
 
+/// A publish the share could not take because a file on it was busy (the other
+/// client mid-upload, a lock, antivirus). Nothing was lost: this sync's rows
+/// are already committed in the local mirror and the sync cursor travels
+/// inside that same file. The flag only means "retry the PUBLISH first on the
+/// next sync" — pulling in response would roll back exactly the rows we just
+/// wrote, which is the one thing a failed push must never do.
+static PUSH_DEFERRED: AtomicBool = AtomicBool::new(false);
+
 /// Outcome of a single `sync` child attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncFailure {
@@ -3198,7 +3206,38 @@ fn db_pull_now(db: &Path) -> (String, String) {
         settings.server_fp = Some(fp);
         let _ = crate::db_settings::write_settings(&settings);
     }
+    // Journals ride BESIDE the base (docs/clients.md): other clients publish
+    // delta-<serial>-<capture>.db instead of re-uploading the whole store, so
+    // a base that is "up to date" may still have new side-cars to fold in.
+    // apply_journal is idempotent (shared core), so running this on every
+    // pull — even a skipped one — is the safe, stateless rule.
+    let jr = crate::db_sync::apply_journals(&settings.smb, db);
+    if jr.rows > 0 || !jr.errors.is_empty() {
+        log_activity(
+            "db",
+            if jr.errors.is_empty() { "ok" } else { "failed" },
+            &format!(
+                "db journals: merged {} rows from {} file(s){}",
+                jr.rows,
+                jr.applied.len(),
+                if jr.errors.is_empty() { String::new() } else { format!(" — {}", jr.errors.join("; ")) },
+            ),
+        );
+    }
+    if !jr.applied.is_empty() {
+        // Remember what THIS client folded in: the next successful whole-file
+        // publish carries those rows in the base, and only those journals get
+        // pruned from the share.
+        applied_journals().lock().unwrap_or_else(|e| e.into_inner()).extend(jr.applied);
+    }
     (outcome.label().to_string(), outcome.detail())
+}
+
+/// Journals this client has applied locally and may prune once (and if) its
+/// next whole-file publish folds them into the base.
+fn applied_journals() -> &'static Mutex<Vec<String>> {
+    static A: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    A.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Publish the local mirror to the share (docs/clients.md): snapshot + upload,
@@ -3220,6 +3259,31 @@ fn db_push_now(local: &Path) -> (String, String) {
         settings.server_fp = Some(fp);
         let _ = crate::db_settings::write_settings(&settings);
     }
+    // A successful whole-file publish folded every journal we applied at the
+    // last pull into the new base — exactly those (and only those) can go.
+    // Anything that failed to apply, or arrived after the pull, stays on the
+    // share untouched; deletion uses share-delete so a busy file survives.
+    if outcome.label() == "ok" {
+        let names = std::mem::take(&mut *applied_journals().lock().unwrap_or_else(|e| e.into_inner()));
+        let removed = crate::db_sync::prune_journals(&settings.smb, &names);
+        if !names.is_empty() {
+            log_activity(
+                "db",
+                "ok",
+                &format!("db journals: pruned {removed}/{} folded file(s)", names.len()),
+            );
+        }
+        if removed < names.len() {
+            // some were busy — retry the survivors after the next success
+            applied_journals().lock().unwrap_or_else(|e| e.into_inner()).extend(names);
+        }
+    }
+    // Refusal is not the end of the story — but the fix is not here either.
+    // The caller's sync loop owns the operation, and the right continuation is
+    // pull -> RESUME the sync (the cursor travels inside the pulled file, so
+    // the child re-drains only the lost tail) -> push, as one attempt. All we
+    // report is the refusal; db_pull_now on this side would silently discard
+    // the ring rows the sync just wrote.
     (outcome.label().to_string(), outcome.detail())
 }
 
@@ -3241,12 +3305,32 @@ fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Res
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(db.to_path_buf());
+    // A publish the share left for later goes first, before anything else: the
+    // rows it carries are already local, and the fingerprint guard still
+    // refuses if the share moved since our last pull, so this is safe to try
+    // at any point in the cycle.
+    if PUSH_DEFERRED.load(Ordering::SeqCst) {
+        log_activity("db", "retry", "retrying a db push the share left pending (busy file)");
+        let (label, detail) = db_push_now(db);
+        if label == "failed" {
+            log_activity(
+                "db",
+                "skipped",
+                &format!("db push still deferred, trying again next cycle: {detail}"),
+            );
+        } else {
+            PUSH_DEFERRED.store(false, Ordering::SeqCst);
+        }
+    }
     let exe = std::env::current_exe().context("locating oura binary")?;
     let target = describe_ring(db, name, serial);
     log_activity("sync", "start", &format!("sync started ({target})"));
     let started = std::time::Instant::now();
     let mut last = String::from("sync failed");
     let mut last_outcome = SyncFailure::Failed;
+    // One in-place recovery per sync if the share moved under us mid-sync
+    // (another client published first). See the success branch below.
+    let mut repulled = false;
     for attempt in 0..SYNC_MAX_ATTEMPTS {
         let attempt_started = std::time::Instant::now();
         let mut c = Command::new(&exe);
@@ -3324,10 +3408,40 @@ fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Res
                 ),
             );
             // Shared-database contract: a successful sync publishes to the
-            // share (docs/clients.md). Never changes the sync result: a
-            // conflict refusal means another client published first, and the
-            // next start's pull recovers — the server stays authoritative.
-            db_push_now(db);
+            // share (docs/clients.md). If the push is REFUSED the share moved
+            // while the ring drained — do not stop at the refusal and do not
+            // just pull (that would strand the rows this sync just wrote):
+            // pull, then let the loop re-run the sync child. The cursor lives
+            // inside the pulled file, so the child re-drains only the lost
+            // tail, and the second push carries the real data. One recovery
+            // per sync; a second refusal defers to the next cycle as before.
+            let (push_label, push_detail) = db_push_now(db);
+            if push_label == "refused" && !repulled && attempt + 1 < SYNC_MAX_ATTEMPTS {
+                repulled = true;
+                last = push_detail.clone();
+                log_activity(
+                    "db",
+                    "ok",
+                    "db push refused — another client published mid-sync; \
+                     re-pulling and resuming the sync to finish it",
+                );
+                db_pull_now(db);
+                continue;
+            }
+            // A push that FAILED (as opposed to being refused) means the share
+            // or a file on it was busy, not that the data was rejected. The
+            // sync itself succeeded, so it stays a success: mark the publish
+            // pending for the next cycle and never pull here.
+            if push_label == "failed" {
+                PUSH_DEFERRED.store(true, Ordering::SeqCst);
+                log_activity(
+                    "db",
+                    "skipped",
+                    &format!(
+                        "db push deferred (share busy): {push_detail}\nthis sync's rows stay                          in the local store; the next sync retries the publish first",
+                    ),
+                );
+            }
             return Ok(stdout_text.lines().last().unwrap_or("synced").trim().to_string());
         }
 

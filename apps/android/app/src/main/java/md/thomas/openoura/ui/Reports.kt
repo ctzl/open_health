@@ -163,11 +163,18 @@ fun SleepReport(s: Summary, night: NightRow, modifier: Modifier = Modifier) {
                 )
             )
         } else {
-            // The model-free (`lite`) build has no hypnogram — say so rather than
-            // rendering an empty chart frame.
+            // Two different absences: the model-free (`lite`) build has no
+            // hypnogram ever; the full build simply has not staged this night
+            // yet (a pass runs after every sync). Say which one it is.
             EmptyNote(
-                "Sleep staging needs the on-device model build. The raw signals below still " +
-                    "come from the shared core."
+                if (md.thomas.openoura.models.ModelPipeline.AVAILABLE) {
+                    "Sleep stages for this night are not computed yet — the on-device " +
+                        "model pass runs after each sync and the chart appears when it " +
+                        "finishes. The raw signals below come from the shared core now."
+                } else {
+                    "Sleep staging needs the on-device model build. The raw signals below still " +
+                        "come from the shared core."
+                }
             )
             night.series?.let { if (it.hr.size > 1) Polysomnograph(night) }
         }
@@ -278,8 +285,12 @@ fun ActivityReport(s: Summary, day: String, modifier: Modifier = Modifier) {
         Rule("detected sessions")
         if (sessions.isEmpty()) {
             EmptyNote(
-                "No sessions detected for this day. Automatic activity detection needs the " +
-                    "on-device model build."
+                "No sessions detected for this day." +
+                    if (md.thomas.openoura.models.ModelPipeline.AVAILABLE) {
+                        " If the model pass has not run since the last sync they may appear after it completes."
+                    } else {
+                        " Automatic activity detection needs the on-device model build."
+                    }
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

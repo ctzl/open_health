@@ -206,6 +206,11 @@ object Prefs {
     // Which registered ring the summary/FFI calls describe, when the DB holds more
     // than one (Settings → ring picker). Empty = auto-detect (single-ring DBs).
     const val RING_SERIAL = "ring.serial"
+    // Unix seconds of this device's last successful db publish (whole-file or
+    // journal). Everything the store captured AFTER that moment is exactly the
+    // content of the next journal push; unset (0) means "never published" —
+    // the first publish must be whole-file. See oura-core create_journal.
+    const val DB_LAST_PUSH_UNIX = "db.last-push-unix"
     const val HEALTH_EXPORT_ENABLED = "health.export.enabled"
     const val HEALTH_EXPORT_FP = "health.export.fp"
 

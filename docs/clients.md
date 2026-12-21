@@ -337,7 +337,33 @@ all. The contract, implemented once per client:
   Push after a **successful ring sync** — never a raw file copy: the same
   `VACUUM INTO` statement the shared core's `backup_database` runs produces a
   consistent single-file snapshot (a WAL-mode `.db` alone is not one),
-  uploaded under a `.upload` temp name and renamed into place atomically.
+  uploaded under a temp name and renamed into place atomically. Temp names
+  must be **unique per attempt** (desktop uses `<file>.upload-<pid>-<nonce>`):
+  a fixed `.upload` name collides across clients — a dead SMB session holding
+  the fixed name once makes every other client's push fail with a sharing
+  violation until that session drops. Only retry on sharing violations
+  (os error 32/33, SMB `STATUS_SHARING_VIOLATION`), never on real errors,
+  and a push that still fails is **deferred**: the next cycle retries that
+  publish before touching the ring, since its rows are already local.
+- **Delta journals (routine publishes never re-upload the base).** A client
+  that only ADDED rows publishes `delta-<serial>-<capture>.db` beside the
+  base instead of the whole store: a tiny DB holding that serial's `events`
+  rows with `captured_unix > <the capture clock at which this client last
+  published>` (a client stores its `last_publish_unix`; first publish is
+  always whole-file), its current `rings` row (this is how a learned auth
+  key reaches the registry cheaply), and its `sync_state` row. Every client
+  applies ALL journals after its pull — via the shared core's
+  `apply_journal` (oura-core) — BEFORE anything reads the store: insert
+  WITHOUT ids onto the content-unique key (`INSERT OR IGNORE` on
+  `serial,tag,ring_timestamp,body`), merge the cursor forward. Ids are local
+  rowids and must never travel — two devices' id spaces collide with
+  DIFFERENT content, and id-carrying replay silently drops rows. Replay is
+  therefore idempotent and order-free; a journal that fails to apply is left
+  in place and retried next pull. Journals never touch the base, so they
+  need no conflict guard and a half-pushed journal cannot corrupt anything.
+  The whole-file path remains the rebase: after a successful whole-file
+  publish, a client prunes exactly the journals IT applied at its last pull
+  (they are now inside the new base) — no others.
 - **Conflict rule: the server wins.** A push whose remote fingerprint
   (`size:mtime`, same string format on both clients) moved since our last
   pull is refused rather than overwriting. Losing unsynced local ring data

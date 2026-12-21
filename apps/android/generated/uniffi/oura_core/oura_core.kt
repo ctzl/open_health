@@ -801,6 +801,10 @@ internal open class UniffiVTableCallbackInterfaceSyncProgressListener(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -844,9 +848,13 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_oura_core_fn_func_add_research_marker(`dbPath`: RustBuffer.ByValue,`label`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Double
+    fun uniffi_oura_core_fn_func_apply_journal(`dbPath`: RustBuffer.ByValue,`journalPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
     fun uniffi_oura_core_fn_func_backup_database(`dbPath`: RustBuffer.ByValue,`destPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_oura_core_fn_func_core_version(uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_oura_core_fn_func_create_journal(`dbPath`: RustBuffer.ByValue,`outPath`: RustBuffer.ByValue,`serial`: RustBuffer.ByValue,`sinceUnix`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_oura_core_fn_func_database_integrity(`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -980,9 +988,13 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_oura_core_checksum_func_add_research_marker(
     ): Short
+    fun uniffi_oura_core_checksum_func_apply_journal(
+    ): Short
     fun uniffi_oura_core_checksum_func_backup_database(
     ): Short
     fun uniffi_oura_core_checksum_func_core_version(
+    ): Short
+    fun uniffi_oura_core_checksum_func_create_journal(
     ): Short
     fun uniffi_oura_core_checksum_func_database_integrity(
     ): Short
@@ -1038,10 +1050,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_oura_core_checksum_func_add_research_marker() != 62335.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_oura_core_checksum_func_apply_journal() != 9469.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_oura_core_checksum_func_backup_database() != 40677.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_func_core_version() != 24695.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_oura_core_checksum_func_create_journal() != 55624.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_func_database_integrity() != 19533.toShort()) {
@@ -1897,6 +1915,38 @@ public object FfiConverterTypeRingSession: FfiConverter<RingSession, Pointer> {
 
 
 
+data class JournalInfo (
+    var `rows`: kotlin.ULong, 
+    var `lastCapture`: kotlin.ULong
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeJournalInfo: FfiConverterRustBuffer<JournalInfo> {
+    override fun read(buf: ByteBuffer): JournalInfo {
+        return JournalInfo(
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: JournalInfo) = (
+            FfiConverterULong.allocationSize(value.`rows`) +
+            FfiConverterULong.allocationSize(value.`lastCapture`)
+    )
+
+    override fun write(value: JournalInfo, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`rows`, buf)
+            FfiConverterULong.write(value.`lastCapture`, buf)
+    }
+}
+
+
+
 /**
  * What a successful [`RingSession::pair`] installed.
  *
@@ -2366,6 +2416,20 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     
 
         /**
+         * Apply one journal onto `db_path` (see module comment: id-safe, idempotent,
+         * cursor-forward-only). Returns the number of event rows newly inserted.
+         */
+    @Throws(SyncException::class) fun `applyJournal`(`dbPath`: kotlin.String, `journalPath`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(SyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_oura_core_fn_func_apply_journal(
+        FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`journalPath`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Write a clean single-file copy of the database to `dest_path` — the export half of
          * backup/restore.
          *
@@ -2394,6 +2458,22 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_oura_core_fn_func_core_version(
         _status)
+}
+    )
+    }
+    
+
+        /**
+         * Build a journal of everything `db_path` captured after `since_unix` for
+         * `serial`. `rows == 0` means nothing new — the caller skips the upload.
+         * Callers name the uploaded file `delta-<serial>-<last_capture>.db` so the
+         * range is visible from the share listing alone.
+         */
+    @Throws(SyncException::class) fun `createJournal`(`dbPath`: kotlin.String, `outPath`: kotlin.String, `serial`: kotlin.String, `sinceUnix`: kotlin.ULong): JournalInfo {
+            return FfiConverterTypeJournalInfo.lift(
+    uniffiRustCallWithError(SyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_oura_core_fn_func_create_journal(
+        FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`outPath`),FfiConverterString.lower(`serial`),FfiConverterULong.lower(`sinceUnix`),_status)
 }
     )
     }

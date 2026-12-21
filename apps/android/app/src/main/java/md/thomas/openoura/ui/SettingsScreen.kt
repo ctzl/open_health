@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import md.thomas.openoura.core.Core
 import md.thomas.openoura.store.Prefs
 import md.thomas.openoura.store.SmbDb
@@ -121,16 +122,24 @@ fun SettingsScreen(vm: SummaryViewModel, onBack: () -> Unit) {
                     status = "saved"
                 }
                 Action("pull now") {
-                    busy = true; status = "pulling…"
+                    busy = true; status = "queued — this phone is busy with the local db (a sync or model pass); the pull starts when it is free…"
                     scope.launch {
-                        val r = withContext(Dispatchers.IO) { SmbDb.pullManual(context) }
+                        val r = withContext(Dispatchers.IO) {
+                            md.thomas.openoura.DbGate.lock.withLock {
+                                SmbDb.pullManual(context) { msg -> scope.launch { status = msg } }
+                            }
+                        }
                         status = describe(r); busy = false
                     }
                 }
                 Action("push now") {
-                    busy = true; status = "pushing…"
+                    busy = true; status = "queued — this phone is busy with the local db (a sync or model pass); the push starts when it is free…"
                     scope.launch {
-                        val r = withContext(Dispatchers.IO) { SmbDb.pushAfterSync(context) }
+                        val r = withContext(Dispatchers.IO) {
+                            md.thomas.openoura.DbGate.lock.withLock {
+                                SmbDb.pushAfterSync(context) { msg -> scope.launch { status = msg } }
+                            }
+                        }
                         status = describe(r); busy = false
                     }
                 }

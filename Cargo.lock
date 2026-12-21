@@ -2253,6 +2253,7 @@ dependencies = [
  "hex",
  "libc",
  "nssa-plumbing",
+ "oura-core",
  "oura-dna",
  "oura-link",
  "oura-models",

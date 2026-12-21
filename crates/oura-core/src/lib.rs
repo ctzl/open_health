@@ -105,6 +105,166 @@ pub fn backup_database(db_path: String, dest_path: String) -> Result<u64, SyncEr
         .map_err(|e| SyncError::Failed(format!("backup written but unreadable: {e}")))
 }
 
+// ---- delta journals (docs/clients.md) -------------------------------------
+//
+// Routine publishes used to re-upload the WHOLE store (950 MB for a few
+// thousand new events) — the phone's sustained-TX path can't even complete it
+// reliably on this network (two Connection resets at ~100 MB in). A journal is
+// instead a tiny database containing ONLY what is new: `events` rows captured
+// after `since_unix` (this client's capture clock — the same wall-clock value
+// the store stamps on every insert), the ring's current `rings` row (this is
+// how an auth key a client learned reaches the registry), and the updated
+// `sync_state` cursor row. Consumers (every client, after its block-delta
+// pull) ATTACH and INSERT OR IGNORE WITHOUT ids: the events UNIQUE key
+// (serial, tag, ring_timestamp, body) is the content identity, so replay is
+// idempotent and order-tolerant across devices — crucially, ids are local to
+// each copy and are deliberately NOT transported (a journal built on one
+// device's rowids could collide with different rows on another and silently
+// drop them). The cursor merges forward. The authoritative file is never
+// rewritten by a journal, so a half-pushed journal can never corrupt anything.
+// Whole-file pushes stay as the first-publish/rebase path; a client tracks
+// when it last published (`last_push_unix`) and journals everything captured
+// since. A journal deliberately carries only ring-sync tables; other tables
+// (dna, readings, sidecars) continue to travel with whole-file pushes.
+
+/// Build a journal of everything `db_path` captured after `since_unix` for
+/// `serial`. `rows == 0` means nothing new — the caller skips the upload.
+/// Callers name the uploaded file `delta-<serial>-<last_capture>.db` so the
+/// range is visible from the share listing alone.
+#[uniffi::export]
+pub fn create_journal(
+    db_path: String,
+    out_path: String,
+    serial: String,
+    since_unix: u64,
+) -> Result<JournalInfo, SyncError> {
+    let _ = std::fs::remove_file(&out_path);
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| SyncError::Failed(format!("opening {db_path}: {e}")))?;
+        conn.execute("VACUUM INTO ?1", [&out_path])
+            .map_err(|e| SyncError::Failed(format!("writing the journal: {e}")))?;
+    }
+    let out = rusqlite::Connection::open(&out_path)
+        .map_err(|e| SyncError::Failed(format!("opening journal: {e}")))?;
+    let since = since_unix as i64;
+    out.execute(
+        "DELETE FROM events WHERE NOT (serial = ?1 AND captured_unix > ?2)",
+        rusqlite::params![&serial, since],
+    )
+    .map_err(|e| SyncError::Failed(format!("trimming journal events: {e}")))?;
+    // The surviving rows keep this copy's local rowids, which mean nothing
+    // elsewhere — apply_journal deliberately does not read the id column.
+    out.execute("DELETE FROM rings WHERE serial <> ?1", [&serial])
+        .map_err(|e| SyncError::Failed(format!("trimming journal rings: {e}")))?;
+    out.execute("DELETE FROM sync_state WHERE serial <> ?1", [&serial])
+        .map_err(|e| SyncError::Failed(format!("trimming journal sync_state: {e}")))?;
+    out.execute("VACUUM", [])
+        .map_err(|e| SyncError::Failed(format!("compacting journal: {e}")))?;
+    let (rows, last): (i64, i64) = out
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(captured_unix), 0) FROM events",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    Ok(JournalInfo { rows: rows.max(0) as u64, last_capture: last.max(0) as u64 })
+}
+
+#[derive(uniffi::Record)]
+pub struct JournalInfo {
+    pub rows: u64,
+    pub last_capture: u64,
+}
+
+/// Apply one journal onto `db_path` (see module comment: id-safe, idempotent,
+/// cursor-forward-only). Returns the number of event rows newly inserted.
+#[uniffi::export]
+pub fn apply_journal(db_path: String, journal_path: String) -> Result<u64, SyncError> {
+    let conn = rusqlite::Connection::open(&db_path)
+        .map_err(|e| SyncError::Failed(format!("opening {db_path}: {e}")))?;
+    conn.execute("ATTACH DATABASE ?1 AS j", [&journal_path])
+        .map_err(|e| SyncError::Failed(format!("attaching journal: {e}")))?;
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO main.events \
+             (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+             SELECT serial, tag, name, ring_timestamp, body, decoded_json, captured_unix FROM j.events",
+            [],
+        )
+        .map_err(|e| SyncError::Failed(format!("applying journal events: {e}")))?;
+    // Merge rings + sync_state explicitly rather than with UPDATE...FROM:
+    // clearer across SQLite versions, and errors must surface, not vanish.
+    {
+        let mut stmt = conn
+            .prepare("SELECT serial, name, auth_key_hex, key_source, note, added_unix, last_seen_unix FROM j.rings")
+            .map_err(|e| SyncError::Failed(format!("reading journal rings: {e}")))?;
+        let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>, i64, Option<i64>)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+                ))
+            })
+            .map_err(|e| SyncError::Failed(format!("reading journal rings: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SyncError::Failed(format!("reading journal rings: {e}")))?;
+        drop(stmt);
+        for (serial, name, key, source, note, added, seen) in rows {
+            let changed = conn
+                .execute(
+                    "UPDATE rings SET \
+                     name = COALESCE(NULLIF(name,''), ?2), \
+                     auth_key_hex = COALESCE(NULLIF(?3,''), auth_key_hex), \
+                     key_source = CASE WHEN NULLIF(?3,'') IS NOT NULL THEN ?4 ELSE key_source END, \
+                     note = COALESCE(?5, note), \
+                     last_seen_unix = MAX(COALESCE(last_seen_unix,0), ?7) \
+                     WHERE serial = ?1",
+                    rusqlite::params![&serial, &name, &key, &source, &note, added, &seen],
+                )
+                .map_err(|e| SyncError::Failed(format!("merging ring row: {e}")))?;
+            if changed == 0 {
+                conn.execute(
+                    "INSERT INTO rings (serial, name, auth_key_hex, key_source, note, added_unix, last_seen_unix) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    rusqlite::params![&serial, &name, &key, &source, &note, added, &seen],
+                )
+                .map_err(|e| SyncError::Failed(format!("inserting ring row: {e}")))?;
+            }
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare("SELECT serial, next_cursor, last_sync_unix FROM j.sync_state")
+            .map_err(|e| SyncError::Failed(format!("reading journal sync_state: {e}")))?;
+        let rows: Vec<(String, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| SyncError::Failed(format!("reading journal sync_state: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SyncError::Failed(format!("reading journal sync_state: {e}")))?;
+        drop(stmt);
+        for (serial, cursor, when) in rows {
+            let changed = conn
+                .execute(
+                    "UPDATE sync_state SET next_cursor = MAX(next_cursor, ?2), last_sync_unix = MAX(last_sync_unix, ?3) WHERE serial = ?1",
+                    rusqlite::params![&serial, cursor, when],
+                )
+                .map_err(|e| SyncError::Failed(format!("merging cursor: {e}")))?;
+            if changed == 0 {
+                conn.execute(
+                    "INSERT INTO sync_state (serial, next_cursor, last_sync_unix) VALUES (?1,?2,?3)",
+                    rusqlite::params![&serial, cursor, when],
+                )
+                .map_err(|e| SyncError::Failed(format!("inserting cursor: {e}")))?;
+            }
+        }
+    }
+    let _ = conn.execute("DETACH DATABASE j", []);
+    Ok(inserted as u64)
+}
+
 /// Every decoded event the ring has sent, newest first — the raw-data browser and
 /// the debug charts behind it.
 ///
@@ -925,6 +1085,148 @@ fn parse_key(hex: &str) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Journal tests use the store's real DDL by hand — they must exercise the
+    // exact columns (id, content UNIQUE key, rings key mirror) that the
+    // journal's INSERT OR IGNORE safety rests on.
+    fn journal_fixture_db(path: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sync_state (serial TEXT PRIMARY KEY, next_cursor INTEGER NOT NULL, last_sync_unix INTEGER NOT NULL);
+             CREATE TABLE rings (serial TEXT PRIMARY KEY, name TEXT NOT NULL, auth_key_hex TEXT, key_source TEXT, note TEXT, added_unix INTEGER NOT NULL, last_seen_unix INTEGER);
+             CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, serial TEXT NOT NULL, tag INTEGER NOT NULL, name TEXT NOT NULL, ring_timestamp INTEGER NOT NULL, body BLOB NOT NULL, decoded_json TEXT, captured_unix INTEGER NOT NULL, UNIQUE(serial, tag, ring_timestamp, body));",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn journal_insert_event(conn: &rusqlite::Connection, serial: &str, id: i64, ts: i64) {
+        conn.execute(
+            "INSERT INTO events (id, serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+             VALUES (?1,?2,7,'HeartBEAT',?3,?4,'{}',?3)",
+            rusqlite::params![id, serial, ts, format!("body-{id}").as_bytes()],
+        )
+        .unwrap();
+    }
+
+    /// Same CONTENT as journal_insert_event's row `n` but under a different
+    /// local id — how a second device legitimately holds the same event.
+    fn journal_insert_same_content(conn: &rusqlite::Connection, serial: &str, id: i64, n: i64) {
+        conn.execute(
+            "INSERT INTO events (id, serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+             VALUES (?1,?2,7,'HeartBEAT',?3,?4,'{}',?3)",
+            rusqlite::params![id, serial, 1000 + n, format!("body-{n}").as_bytes()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn journal_carries_only_new_rows_and_the_key_mirror() {
+        let dir = std::env::temp_dir().join(format!("oura-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.db");
+        let jrn = dir.join("j.db");
+        {
+            let c = journal_fixture_db(&src);
+            c.execute(
+                "INSERT INTO rings VALUES ('R1','ring','deadbeef','phone-sync',NULL,1,NULL)",
+                [],
+            )
+            .unwrap();
+            for id in 1..=3 {
+                journal_insert_event(&c, "R1", id, 1000 + id);
+            }
+            c.execute("INSERT INTO sync_state VALUES ('R1', 3002, 1002)", []).unwrap();
+        }
+        // captured_unix > 1002 selects exactly the third row.
+        let info = create_journal(
+            src.to_string_lossy().into(),
+            jrn.to_string_lossy().into(),
+            "R1".into(),
+            1002,
+        )
+        .unwrap();
+        assert_eq!(info.rows, 1, "only the row captured after the cutoff");
+        assert_eq!(info.last_capture, 1003);
+        {
+            let j = rusqlite::Connection::open(&jrn).unwrap();
+            let stamps: Vec<i64> = j
+                .prepare("SELECT ring_timestamp FROM events ORDER BY ring_timestamp")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect();
+            assert_eq!(stamps, vec![1003]);
+            let key: String = j
+                .query_row("SELECT auth_key_hex FROM rings WHERE serial='R1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(key, "deadbeef");
+            let cur: i64 = j
+                .query_row("SELECT next_cursor FROM sync_state WHERE serial='R1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cur, 3002, "the journal carries the current ring cursor");
+        }
+
+        // Apply onto a copy that holds the first two events under DIFFERENT
+        // local ids (101,102 — a diverged rowid space) and NO key.
+        let dst = dir.join("dst.db");
+        {
+            let c = journal_fixture_db(&dst);
+            c.execute("INSERT INTO rings VALUES ('R1','ring',NULL,NULL,NULL,1,NULL)", []).unwrap();
+            journal_insert_same_content(&c, "R1", 101, 1);
+            journal_insert_same_content(&c, "R1", 102, 2);
+            c.execute("INSERT INTO sync_state VALUES ('R1', 3001, 1002)", []).unwrap();
+        }
+        let inserted = apply_journal(dst.to_string_lossy().into(), jrn.to_string_lossy().into()).unwrap();
+        assert_eq!(inserted, 1, "the id divergence must not drop the new row");
+        let d = rusqlite::Connection::open(&dst).unwrap();
+        let count: i64 = d.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3, "no duplicate for the content already present");
+        let key: String = d
+            .query_row("SELECT auth_key_hex FROM rings WHERE serial='R1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(key, "deadbeef", "the learned key propagates");
+        let cur: i64 = d
+            .query_row("SELECT next_cursor FROM sync_state WHERE serial='R1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cur, 3002, "the ring cursor only moves forward");
+
+        // Idempotent replay: applying the same journal again changes nothing.
+        let again = apply_journal(dst.to_string_lossy().into(), jrn.to_string_lossy().into()).unwrap();
+        assert_eq!(again, 0);
+        let count: i64 = d.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3);
+
+        // Cursor never moves backward: a stale journal onto an ahead target.
+        d.execute("UPDATE sync_state SET next_cursor = 9009 WHERE serial='R1'", []).unwrap();
+        apply_journal(dst.to_string_lossy().into(), jrn.to_string_lossy().into()).unwrap();
+        let cur: i64 = d
+            .query_row("SELECT next_cursor FROM sync_state WHERE serial='R1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cur, 9009);
+    }
+
+    #[test]
+    fn journal_with_nothing_new_captures_zero() {
+        let dir = std::env::temp_dir().join(format!("oura-journal0-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.db");
+        {
+            let c = journal_fixture_db(&src);
+            journal_insert_event(&c, "R1", 1, 1001);
+            c.execute("INSERT INTO sync_state VALUES ('R1', 1, 1001)", []).unwrap();
+        }
+        let info = create_journal(
+            src.to_string_lossy().into(),
+            dir.join("j.db").to_string_lossy().into(),
+            "R1".into(),
+            1001,
+        )
+        .unwrap();
+        assert_eq!(info.rows, 0);
+        assert_eq!(info.last_capture, 0);
+    }
 
     #[test]
     fn minted_keys_round_trip_through_hex() {

@@ -85,6 +85,9 @@ object ActivityModel {
 
         // One streamed pass over exactly the tags this model reads: constant memory
         // regardless of history length (a full in-memory event list OOM'd the phone).
+        // NOT floored: this model's per-day fingerprints need whole days, and a day
+        // can straddle an insertion-order cut (rows for one day are captured across
+        // days). The whole-path skip and per-day fp cache keep repeat runs cheap.
         log("models", "activity: streaming base tags")
         store.stream(listOf(0x50, 0x47, 0x46, 0x80)) { events ->
         for (e in events) {

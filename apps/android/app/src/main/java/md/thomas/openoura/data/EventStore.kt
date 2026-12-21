@@ -459,6 +459,21 @@ object EventStore {
             }
         }
 
+        /** Lowest events.id among rows captured at/after [cutoffUnix]. Derived
+         *  fresh per run (never persisted): valid against ANY base file, since
+         *  captured_unix is wall time and a row's capture always follows the
+         *  real time it records. Consumers that only use rows newer than a
+         *  horizon safely scan from here when cutoffUnix sits well below that
+         *  horizon's start. */
+        fun minIdSince(cutoffUnix: Long): Long? {
+            db.rawQuery(
+                "SELECT min(id) FROM events WHERE captured_unix >= ?",
+                arrayOf(cutoffUnix.toString()),
+            ).use {
+                return if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+            }
+        }
+
         /** Highest global clock key currently in the store (both branches). */
         fun maxRowKey(): Pair<Long, Long>? {
             var best: Pair<Long, Long>? = null
@@ -502,12 +517,28 @@ object EventStore {
          * One tag-filtered pass; the consumer sees each row exactly once, none retained.
          * [withFields]=false projects decoded_json as NULL — for body-only tags (step
          * packets) it skips per-row JSON parsing entirely, which is ~2/3 of the row cost.
+         * [sinceId] bounds the scan to events inserted at or after that events.id
+         * (insertion order — monotonic within one db file, unlike ring_timestamp,
+         * which is a per-boot decisecond counter and RESETS on ring reboots, and
+         * unlike file identity, which a delta-journal merge legitimately grows).
+         * Callers must invalidate a floor whenever the base db FILE is replaced
+         * (a pull), since the replacement renumbers ids. Correctness with a floor
+         * rests on event rows being append-only per decoder build: a model's older
+         * days cannot gain rows, and a decode-version change bumps the model
+         * cache's global key (it embeds the app build) anyway.
          */
-        fun <R> stream(tags: List<Int>, withFields: Boolean = true, process: (Sequence<Ev>) -> R): R {
-            val args = tags.map { it.toString() }.toTypedArray()
+        fun <R> stream(
+            tags: List<Int>,
+            withFields: Boolean = true,
+            sinceId: Long? = null,
+            process: (Sequence<Ev>) -> R,
+        ): R {
+            val args = (tags.map { it.toString() } +
+                if (sinceId != null) listOf(sinceId.toString()) else emptyList()).toTypedArray()
             val jsonCol = if (withFields) "decoded_json" else "CAST(NULL AS TEXT)"
             val sql = "SELECT ring_timestamp, tag, $jsonCol, captured_unix, body FROM events " +
-                "WHERE tag IN (${placeholders(tags.size)}) AND decoded_json IS NOT NULL"
+                "WHERE tag IN (${placeholders(tags.size)}) AND decoded_json IS NOT NULL" +
+                if (sinceId != null) " AND id >= ?" else ""
             val t0 = android.os.SystemClock.elapsedRealtime()
             var rows = 0L
             var nextBeacon = 250_000L

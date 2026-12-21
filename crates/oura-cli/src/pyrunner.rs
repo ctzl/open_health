@@ -17,9 +17,18 @@ pub fn repo_root(marker: &Path) -> Option<PathBuf> {
             .find(|d| d.join(marker).is_file())
             .map(Path::to_path_buf)
     };
-    std::env::current_dir()
+    // Prefer the tree the RUNNING BINARY was built in: a sibling checkout (the
+    // upstream fork) carries the same marker files, and resolving through the
+    // launch CWD there silently swaps in the wrong tree's tools, venv and
+    // web assets (dashboard icons are served from <root>/dashboard/web).
+    std::env::current_exe()
         .ok()
-        .and_then(|d| find(&d))
+        .and_then(|exe| find(&exe))
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| find(&d))
+        })
         .or_else(|| find(Path::new(env!("CARGO_MANIFEST_DIR"))))
 }
 

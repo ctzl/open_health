@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.store.DB
 import md.thomas.openoura.store.Prefs
+import kotlinx.coroutines.sync.withLock
 import md.thomas.openoura.store.RingKeyStore
 import md.thomas.openoura.store.SmbDb
 import md.thomas.openoura.store.isValidRingKey
@@ -220,7 +221,11 @@ class SyncEngine(private val context: Context) {
         // desktop sync elsewhere is folded in before we add ring data to it.
         if (SmbDb.configured(context)) {
             onStatus("fetching shared database…")
-            log("sync", "shared-db pull: ${withContext(Dispatchers.IO) { SmbDb.pullIfStale(context) }}")
+            log("sync", "shared-db pull: ${withContext(Dispatchers.IO) {
+                md.thomas.openoura.DbGate.lock.withLock {
+                    SmbDb.pullIfStale(context) { msg -> onStatus(msg) }
+                }
+            }}")
         }
 
         // A multi-hour first sync must not die because the screen locked. Unlike iOS's
@@ -274,11 +279,16 @@ class SyncEngine(private val context: Context) {
                 log("sync", "starting FFI sync() — authenticate, app stream, then event drain")
                 try {
                     val report = withContext(Dispatchers.IO) {
-                        session.sync(
-                            dbPath = DB.writePath(context),
-                            keyHex = key,
-                            progress = ProgressBridge(onStatus),
-                        )
+                        // Serialized against the SMB push and the model pass (DbGate):
+                        // inserts here mutate the WAL, and either of those holds a
+                        // read cursor over the same file for minutes.
+                        md.thomas.openoura.DbGate.lock.withLock {
+                            session.sync(
+                                dbPath = DB.writePath(context),
+                                keyHex = key,
+                                progress = ProgressBridge(onStatus),
+                            )
+                        }
                     }
                     RingKeyStore.save(context, key)
                     val completedAt = System.currentTimeMillis()
@@ -295,7 +305,11 @@ class SyncEngine(private val context: Context) {
                         // Publish the updated store back to the share: a consistent
                         // VACUUM INTO snapshot uploaded atomically (see SmbDb).
                         onStatus("publishing shared database…")
-                        log("sync", "shared-db push: ${withContext(Dispatchers.IO) { SmbDb.pushAfterSync(context) }}")
+                        log("sync", "shared-db push: ${withContext(Dispatchers.IO) {
+                            md.thomas.openoura.DbGate.lock.withLock {
+                                SmbDb.pushAfterSync(context) { msg -> onStatus(msg) }
+                            }
+                        }}")
                     }
                     onStatus("synced — ${report.inserted} new events from ${report.serial}")
                     return@coroutineScope report
