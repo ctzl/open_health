@@ -1,0 +1,5 @@
+# Shell build scripts are executed by bash (git-bash, Linux, macOS). A CRLF
+# shebang dies with "bad interpreter: /bin/bash^M" and silent truncation of
+# quoted values, so keep every .sh LF in the working tree regardless of a
+# contributor's core.autocrlf.
+*.sh text eol=lf

@@ -56,6 +56,10 @@ if [ -z "${PYTHON:-}" ] && [ -x "$REPO/.venv/bin/python" ]; then
     PYTHON="$REPO/.venv/bin/python"
 fi
 PY="${PYTHON:-$(command -v python3)}"
+# Windows venvs live in Scripts/, not bin/ — prefer the repo venv in either layout.
+if [ -z "${PYTHON:-}" ] && [ -x "$REPO/.venv/Scripts/python.exe" ]; then
+    PY="$REPO/.venv/Scripts/python.exe"
+fi
 "$PY" -c "import yaml, typing_extensions" 2>/dev/null || {
     echo "the build's codegen needs pyyaml + typing_extensions on $PY" >&2
     echo "  python3 -m venv $REPO/.venv && $REPO/.venv/bin/pip install pyyaml typing_extensions" >&2
@@ -68,16 +72,34 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5   # cmake 4.x compat for old submodules
 # non-x86_64 Linux host it cannot even find the NDK's unified sysroot. The shim NDK
 # solves both: CMake picks "the NDK's" compiler by its own rules, and that compiler is a
 # wrapper around the host's native clang. See android_cmake_ndk in android-env.sh.
-SHIM_NDK="$(ANDROID_NDK_SHIM="$ROOT/ndk-shim" android_cmake_ndk)"
-echo "==> shim NDK: $SHIM_NDK (host compiler: $HOST_CC)"
+#
+# On a Windows host the shim is pointless — the NDK's prebuilt toolchain IS native
+# (toolchains/llvm/prebuilt/windows-x86_64 carries Windows clang/clang++/lld), and a
+# #!/bin/sh wrapper script would not even be executable by CMake there. Use the real NDK.
+case "$(basename "$NDK_PREBUILT")" in
+    windows-*)
+        echo "==> host-matching NDK toolchain ($(basename "$NDK_PREBUILT")) — no shim needed"
+        SHIM_NDK="$ANDROID_NDK_HOME"
+        # Native tools (cmake, ninja from a Windows venv) cannot open /c/... paths,
+        # so everything crossing into them must be a native path.
+        winpath() { cygpath -w "$1"; }
+        NATIVE_PATHS=1
+        ;;
+    *)
+        SHIM_NDK="$(ANDROID_NDK_SHIM="$ROOT/ndk-shim" android_cmake_ndk)"
+        winpath() { printf '%s' "$1"; }
+        NATIVE_PATHS=
+        ;;
+esac
+echo "==> cmake NDK: $SHIM_NDK"
 
 echo "==> cmake configure (Android $ABI / lite interpreter / CPU)"
 cmake -GNinja -S . -B "$BUILDDIR" \
-  -DCMAKE_MAKE_PROGRAM="$NINJA" -DPython_EXECUTABLE="$PY" -DPYTHON_EXECUTABLE="$PY" \
+  -DCMAKE_MAKE_PROGRAM="$(winpath "$NINJA")" -DPython_EXECUTABLE="$(winpath "$PY")" -DPYTHON_EXECUTABLE="$(winpath "$PY")" \
   -DCMAKE_SYSTEM_NAME=Android \
   -DCMAKE_SYSTEM_VERSION="$ANDROID_API" \
   -DCMAKE_ANDROID_ARCH_ABI="$ABI" \
-  -DCMAKE_ANDROID_NDK="$SHIM_NDK" \
+  -DCMAKE_ANDROID_NDK="$(winpath "$SHIM_NDK")" \
   -DCMAKE_ANDROID_STL_TYPE=c++_static \
   -DCMAKE_BUILD_TYPE=Release \
   -DANDROID_ABI="$ABI" -DANDROID_PLATFORM="android-$ANDROID_API" \
@@ -88,7 +110,7 @@ cmake -GNinja -S . -B "$BUILDDIR" \
   -DUSE_PYTORCH_QNNPACK=OFF -DUSE_XNNPACK=ON \
   -DUSE_CUDA=OFF -DUSE_VULKAN=OFF -DUSE_NUMPY=OFF -DUSE_OPENMP=OFF \
   -DUSE_BLAS=OFF -DUSE_LAPACK=OFF \
-  -DCMAKE_INSTALL_PREFIX="$PWD/$BUILDDIR/install"
+  -DCMAKE_INSTALL_PREFIX="$(winpath "$PWD/$BUILDDIR/install")"
 
 echo "==> compile + install (long)"
 cmake --build "$BUILDDIR" --target install -- -j"$(nproc)"
