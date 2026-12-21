@@ -179,14 +179,33 @@ class SyncEngine(private val context: Context) {
         smoothedBytesPerSecond = null
         markedIncompleteThisRun = false
 
-        val key = RingKeyStore.load(context)?.trim()
-        if (key == null) {
+        // Key resolution, in order of trust:
+        //   1. the Keystore key — the one this device has actually synced with;
+        //   2. the shared-db registry (rings.auth_key_hex), mirrored by whichever
+        //      client first synced this ring. A second device never needs a second
+        //      paste. If several rings are listed, use the one selected in settings;
+        //      with one ring there is nothing to select.
+        // The key is only *used* here; RingKeyStore.save after success promotes it
+        // to (1), so a db-sourced key becomes a proven local key on first success.
+        var key = RingKeyStore.load(context)?.trim()
+        var keySource = "keystore"
+        if (key.isNullOrEmpty()) {
+            val shared = DB.sharedRingKeys(context)
+            val wanted = Prefs.of(context).getString(Prefs.RING_SERIAL, null)?.trim()
+            val picked = shared.firstOrNull { it.first == wanted }
+                ?: shared.singleOrNull()
+            if (picked != null) {
+                key = picked.second
+                keySource = "shared-db:${picked.first}"
+            }
+        }
+        if (key.isNullOrEmpty()) {
             onStatus("no ring key stored yet — open Sync and paste your 32-hex key")
             return@coroutineScope null
         }
         // A SHA-256-derived fingerprint confirms the *right* key arrived intact without
         // exposing any key bytes (a raw slice would leak key material).
-        log("sync", "run source=$source — key len=${key.length}, fp(sha256)=${secretFingerprint(key)}")
+        log("sync", "run source=$source — key src=$keySource, len=${key.length}, fp(sha256)=${secretFingerprint(key)}")
         if (!isValidRingKey(key)) {
             log("sync", "rejected key: len=${key.length} (need 32 hex chars)")
             onStatus("key must be 32 hex characters")

@@ -360,6 +360,16 @@ all. The contract, implemented once per client:
   blocks, so a ~1 GB mirror costs ~1 MB of Wi-Fi. Any missing, stale,
   inconsistent or unreadable manifest → full download; identical manifests →
   zero bytes. The block/manifest format is pinned by identical fixture
+- **The ring auth key travels with the registry.** `rings.auth_key_hex` is
+  written by whichever client last authenticated the ring (desktop `oura sync`
+  records `desktop sync (BLE)`, the phone's core records `phone-sync` on every
+  successful sync) and is read back by any client that has no locally proven
+  key: the desktop CLI omits `--key-file` and takes it from the row, the app
+  falls back to it when the Keystore is empty (`key src=shared-db:<serial>` in
+  the sync log; on success it becomes the local Keystore key). Keys are not
+  rotated in normal operation — rotation only revokes holders, and every
+  holder is the owner — so a fresh ring needs exactly one keyed run (or pair)
+  to seed the row; everything after that is automatic.
   tests on both sides (`ZERO_BLOCK_SHA256` in `db_sync_tests.rs` and
   `SmbDeltaTest.kt`) — changing one side's format without the other fails
   loudly instead of silently falling back forever.

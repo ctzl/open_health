@@ -779,6 +779,17 @@ impl RingSession {
             .unwrap()
             .upsert_device(&serial, None, info.as_ref())
             .map_err(|e| storage_failure("upsert_device", e, 0))?;
+        // Mirror the auth key this sync just proved into the registry so a puller
+        // (the desktop `oura sync`, the dashboard) can authenticate the same ring
+        // with the key the phone already has. upsert_device created the row, so
+        // this UPDATE lands. Best-effort: a missing mirror costs a --key-file,
+        // never correctness.
+        if !key_hex.trim().is_empty() {
+            let _ = store
+                .lock()
+                .unwrap()
+                .set_ring_key(&serial, key_hex.trim(), "phone-sync");
+        }
         let cursor = store
             .lock()
             .unwrap()

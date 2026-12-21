@@ -2,6 +2,7 @@ package md.thomas.openoura.store
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.database.sqlite.SQLiteDatabase
 import md.thomas.openoura.data.Profile
 import md.thomas.openoura.data.Summary
 import md.thomas.openoura.data.SummaryJson
@@ -32,6 +33,32 @@ object DB {
 
     /** Absolute path of the DB to WRITE to. Always the writable copy. */
     fun writePath(context: Context): String = file(context).absolutePath
+
+    /**
+     * Auth keys recorded in a local copy of the shared db: every client's first
+     * keyed sync mirrors the key into `rings.auth_key_hex` (oura-core /
+     * oura-store), and every pull carries that row. A second device therefore
+     * never needs a second manual paste. Empty list = no table, no keys, or an
+     * unreadable file — callers treat that as "nothing learned", never an error.
+     */
+    fun sharedRingKeys(dbPath: String): List<Pair<String, String>> = try {
+        SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            db.rawQuery(
+                "SELECT serial, auth_key_hex FROM rings " +
+                    "WHERE auth_key_hex IS NOT NULL AND auth_key_hex <> ''",
+                null,
+            ).use { c ->
+                buildList {
+                    while (c.moveToNext()) add(c.getString(0).trim() to c.getString(1).trim())
+                }
+            }
+        }
+    } catch (_: Exception) {
+        emptyList() // an older db without the rings table is simply "no shared keys"
+    }
+
+    fun sharedRingKeys(context: Context): List<Pair<String, String>> =
+        sharedRingKeys(readPath(context))
 
     /**
      * iOS gets its seed DB for free as a bundle resource; on Android an asset is inside
