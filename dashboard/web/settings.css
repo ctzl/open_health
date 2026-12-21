@@ -46,3 +46,32 @@ details #st-path { margin-top: 8px; width: 100%; box-sizing: border-box; }
 }
 .st-msg { font-size: 13px; }
 .st-note { margin-top: 14px; max-width: 70ch; }
+#st-share { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
+.st-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.st-fields input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-family: ui-monospace, monospace;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #d7d7d7);
+  border-radius: 6px;
+  background: var(--foreground, #fff);
+  color: var(--text, inherit);
+}
+.st-status {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 4px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #d7d7d7);
+  border-radius: 8px;
+  background: var(--card, #fafafa);
+  min-height: 2.5em;
+}

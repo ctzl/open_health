@@ -318,27 +318,36 @@ Ring 5 validation exposed malformed tail envelopes with near-`u32::MAX` timestam
 discarding those impossible records prevents a new poisoned cursor while preserving
 the surrounding valid events and terminal summary.
 
-## Shared database placement (desktop ↔ phone, LAN/SMB)
+## Shared database placement (LAN/SMB server is authoritative)
 
-Both the desktop and the phone can open *the same* `oura.db`, but nobody shares
-the file **open** — SQLite WAL over a network share is corruption-prone, and
-Android cannot mount SMB at all. The contract, implemented once per client:
+The always-on LAN server's SMB share holds the **authoritative** `oura.db`;
+every other client works on a **local mirror** of it. Nobody opens the share's
+file over the network: SQLite WAL relies on memory-mapped sidecars that
+network filesystems do not handle reliably, and Android cannot mount SMB at
+all. The contract, implemented once per client:
 
-- **The share holds the authoritative copy.** Desktop: `--db` / `OURA_DB_FILE` /
-  `dashboard-settings.json` (the `/settings` page writes it) — one resolution
-  order in `oura-cli`'s `db_settings`, mirrored by `run-dashboard.ps1`.
-  Phone: `SmbDb` (`apps/android/…/store/`).
-- **Phone flow:** pull on app open (before the first read), push after a
-  successful ring sync. The push is never a raw file copy: the shared core's
-  `backup_database` (`VACUUM INTO`) produces a consistent single-file snapshot
-  — a WAL-mode `.db` alone is not one — and it is uploaded under a temp name,
-  then `File.rename(ReplaceIfExists)`d from the open handle, so the desktop
-  never observes a half-written database.
+- **Mirror flow (identical on both clients).** Pull at start (before the
+  first open) — desktop `db_sync::pull` in `oura-cli`, phone `SmbDb.pull`.
+  Push after a **successful ring sync** — never a raw file copy: the same
+  `VACUUM INTO` statement the shared core's `backup_database` runs produces a
+  consistent single-file snapshot (a WAL-mode `.db` alone is not one),
+  uploaded under a `.upload` temp name and renamed into place atomically.
 - **Conflict rule: the server wins.** A push whose remote fingerprint
-  (size, mtime) moved since the phone's last pull is refused (`Outcome.Conflict`)
-  rather than overwriting. Losing unsynced local ring data is safe — the ring
-  still holds its events and the next sync re-reads them — while silently
-  trampling another client's published work is not.
+  (`size:mtime`, same string format on both clients) moved since our last
+  pull is refused rather than overwriting. Losing unsynced local ring data
+  is safe — the ring still holds its events and the next sync re-reads them
+  — while silently trampling another client's published work is not.
+- **Settings.** Phone: the in-app settings screen (host/share/path/user/
+  password). Desktop: the `/settings` page (same fields; the password is
+  stored in the gitignored `dashboard-settings.json`, never returned to any
+  page or log) and `oura db status | pull | push` on the CLI. A settings
+  edit clears the last-seen fingerprint so the next start pulls fresh.
+- **A failed pull never bricks a client:** it serves its last mirror and
+  says so; the conflict check is what keeps a stale mirror from publishing
+  over newer work.
+- `db_path` / `--db` / `OURA_DB_FILE` still resolve the **local** database
+  (the mirror when shared mode is on); without a configured share, direct
+  single-machine use is unchanged.
 
 ## Notes from the decompiled official Android client
 

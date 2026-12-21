@@ -16,6 +16,7 @@ mod activity_model;
 mod blood;
 mod dashboard;
 mod db_settings;
+mod db_sync;
 mod dna;
 mod game;
 #[cfg(feature = "appimage")]
@@ -142,6 +143,15 @@ enum Command {
     Events,
     /// Re-run decoders over already-stored raw event bodies (offline).
     Redecode,
+    /// Shared-database mirror (docs/clients.md): `status` (where things stand),
+    /// `pull` (download the share's authoritative database), `push` (snapshot
+    /// the local database and publish it to the share; refused if the share
+    /// moved since our last pull — the server wins, same rule as the phone).
+    Db {
+        /// One of: status | pull | push
+        #[arg(default_value = "status")]
+        action: String,
+    },
     /// RData bulk raw-sampler control: `state` (read), `stop`/`clear` (teardown),
     /// `probe` (arm ACM-50 ~30 s, measure data rate + battery, auto-teardown).
     /// `probe` writes a persistent flash session but always tears itself down
@@ -654,7 +664,15 @@ async fn main() -> Result<()> {
         Command::Scan => cmd_scan(&cli).await,
         Command::Pair => cmd_pair(&cli).await,
         Command::Info => cmd_info(&cli, &key).await,
-        Command::Sync { no_sync_time, .. } => cmd_sync(&cli, &key, !*no_sync_time).await,
+        Command::Sync { no_sync_time, .. } => {
+            cmd_sync(&cli, &key, !*no_sync_time).await?;
+            // Shared-database contract: a successful ring sync publishes (a
+            // no-op when no share is configured). A conflict refusal is safe
+            // and visible; the next start's pull recovers.
+            db_sync::publish_after_cli_sync(cli.db());
+            Ok(())
+        }
+        Command::Db { action } => cmd_db(&cli, action).await,
         Command::Latest => cmd_latest(&cli, &key).await,
         Command::LiveHr { seconds, raw } => cmd_live_hr(&cli, &key, *seconds, *raw).await,
         Command::Accel { seconds } => cmd_accel(&cli, &key, *seconds).await,
@@ -1283,6 +1301,56 @@ async fn drain_events_into_store(
         return Err(e).context(ctx);
     }
     Ok((outcome.events_synced, outcome.next_cursor))
+}
+
+/// Shared-database mirror commands (docs/clients.md).
+async fn cmd_db(cli: &Cli, action: &str) -> Result<()> {
+    let mut settings = db_settings::read_settings();
+    if !db_sync::configured(&settings.smb) {
+        anyhow::bail!(
+            "no shared database configured — set one on the dashboard's /settings page \
+             (or in {})",
+            db_settings::settings_path().display()
+        );
+    }
+    db_sync::ensure_session(&settings.smb).map_err(anyhow::Error::msg)?;
+    let local = cli.db();
+    let remote = db_sync::remote_file(&settings.smb);
+    match action {
+        "status" => {
+            println!("local:  {} {}", local.display(), db_sync::fingerprint(local).unwrap_or_else(|| "(absent)".into()));
+            println!("share:  {} {}", remote.display(), db_sync::fingerprint(&remote).unwrap_or_else(|| "(unreachable or absent)".into()));
+            println!("seen:   {}", settings.server_fp.as_deref().unwrap_or("(never pulled or pushed)"));
+            println!("policy: the share is authoritative; a push whose remote moved is refused");
+            Ok(())
+        }
+        "pull" => {
+            let (outcome, new_fp) = db_sync::pull(&settings.smb, local, settings.server_fp.as_deref());
+            println!("pull: {} — {}", outcome.label(), outcome.detail());
+            if let Some(fp) = new_fp {
+                settings.server_fp = Some(fp);
+                db_settings::write_settings(&settings)?;
+            }
+            if matches!(outcome, db_sync::Outcome::Failed(_)) {
+                anyhow::bail!("pull failed");
+            }
+            Ok(())
+        }
+        "push" => {
+            let (outcome, new_fp) = db_sync::push(&settings.smb, local, settings.server_fp.as_deref());
+            println!("push: {} — {}", outcome.label(), outcome.detail());
+            if let Some(fp) = new_fp {
+                settings.server_fp = Some(fp);
+                db_settings::write_settings(&settings)?;
+            }
+            match outcome {
+                db_sync::Outcome::Failed(_) => anyhow::bail!("push failed"),
+                db_sync::Outcome::Conflict(_) => anyhow::bail!("push refused: the share moved since our last pull (run pull first)"),
+                _ => Ok(()),
+            }
+        }
+        other => anyhow::bail!("unknown db action {other:?} — expected status | pull | push"),
+    }
 }
 
 async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<()> {

@@ -33,11 +33,11 @@
       <section class="panel" id="st-db-panel">
         <h2>Database location</h2>
         <p class="muted">
-          Where the shared <code>oura.db</code> lives: on this machine, or on a
-          LAN/SMB share (a mapped drive like <code>Y:\Oura\oura.db</code> or a
-          UNC path like <code>\\192.0.2.10\share\Oura\oura.db</code>). The
-          Android app pulls and pushes that same file, so the server copy is the
-          one every client converges on.
+          Two ways to place the database. <strong>On this machine</strong> keeps
+          a single local copy. <strong>Mirror from a LAN/SMB server</strong>
+          makes the always-on server's share the authoritative copy — the same
+          file the Open Oura app pulls and pushes — while this dashboard works
+          on a local mirror. Never open SQLite directly across the network.
         </p>
         <div class="st-current">
           <span class="st-label">Serving right now</span>
@@ -45,17 +45,62 @@
         </div>
         <div class="st-choice">
           <label class="st-radio"><input type="radio" name="st-mode" value="local" /> On this machine</label>
-          <label class="st-radio"><input type="radio" name="st-mode" value="smb" /> On a LAN/SMB share</label>
+          <label class="st-radio"><input type="radio" name="st-mode" value="smb" /> Mirror from a LAN/SMB server</label>
         </div>
+
         <div id="st-pick">
           <label class="st-label" for="st-list">Found databases</label>
           <select id="st-list"></select>
           <details>
             <summary>or type a path</summary>
             <input id="st-path" type="text" spellcheck="false"
-                   placeholder="Y:\Oura\oura.db or \\192.0.2.10\share\Oura\oura.db" />
+                   placeholder="D:\Data\oura.db" />
           </details>
         </div>
+
+        <div id="st-share" hidden>
+          <p class="muted">
+            The server copy lives at <code>\\<em>host</em>\<em>share</em>\<em>path</em></code>
+            — the same host/share/path the phone's settings screen asks for.
+            The dashboard pulls it at startup and publishes after a successful
+            sync; a newer copy on the share always wins over an unsynced local
+            one (the phone follows the same rule).
+          </p>
+          <div class="st-fields">
+            <div>
+              <label class="st-label" for="st-host">Server</label>
+              <input id="st-host" type="text" spellcheck="false" placeholder="192.0.2.10" />
+            </div>
+            <div>
+              <label class="st-label" for="st-share-name">Share</label>
+              <input id="st-share-name" type="text" spellcheck="false" placeholder="share" />
+            </div>
+            <div>
+              <label class="st-label" for="st-file">Database in the share</label>
+              <input id="st-file" type="text" spellcheck="false" placeholder="Oura/oura.db" />
+            </div>
+            <div>
+              <label class="st-label" for="st-user">User (optional)</label>
+              <input id="st-user" type="text" spellcheck="false" placeholder="Windows account, or blank for the current session" />
+            </div>
+            <div>
+              <label class="st-label" for="st-pass">Password</label>
+              <input id="st-pass" type="password" autocomplete="new-password" placeholder="(unchanged)" />
+            </div>
+            <div>
+              <label class="st-label" for="st-mirror">Local working copy</label>
+              <input id="st-mirror" type="text" spellcheck="false"
+                     placeholder="created by the first pull if it does not exist" />
+            </div>
+          </div>
+          <pre id="st-status" class="st-status" aria-live="polite"></pre>
+          <div class="st-actions">
+            <button id="st-check" class="st-btn" type="button">Check</button>
+            <button id="st-pull" class="st-btn" type="button">Pull now</button>
+            <button id="st-push" class="st-btn" type="button">Push now</button>
+          </div>
+        </div>
+
         <div class="st-actions">
           <button id="st-save" class="st-btn st-btn-primary" type="button">Save</button>
           <button id="st-reset" class="st-btn" type="button">Use defaults</button>
@@ -64,9 +109,10 @@
         <p class="muted st-note">
           Saving writes <code id="st-settings-file"></code> and takes effect the
           next time the dashboard starts — the running server keeps serving the
-          database it already opened. The CLI resolves a database the same way:
-          <code>--db</code> flag, then <code>OURA_DB_FILE</code>, then this
-          setting, then the historical defaults.
+          database it already opened (Pull/Push now act on the spot). The CLI
+          uses the same settings: <code>oura db status | pull | push</code>.
+          Credentials are stored in that file (gitignored) and never shown
+          back by any page or log.
         </p>
       </section>
     </main>

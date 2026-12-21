@@ -19,9 +19,20 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DbSettings {
-    /// Absolute path (or UNC path) to the database, as saved by the settings page.
+    /// Path to the database file this client works on. With `smb` enabled this
+    /// is the LOCAL working mirror (the share stays authoritative); it may
+    /// point at a file that does not exist yet — the first pull creates it.
     #[serde(default)]
     pub db_path: Option<String>,
+    /// Shared-database settings (docs/clients.md): the always-on LAN server
+    /// holds the authoritative copy; we pull at start and push after sync.
+    #[serde(default)]
+    pub smb: crate::db_sync::SmbSettings,
+    /// Fingerprint (`size:mtime`) of the share's file as we last saw it — the
+    /// push conflict check. Cleared whenever the settings are edited (same
+    /// rule as the phone: a settings change means the next start pulls again).
+    #[serde(default)]
+    pub server_fp: Option<String>,
 }
 
 /// The repo root: this module's checkout when running from `target/…` (the exe
@@ -129,7 +140,10 @@ mod tests {
         std::fs::write(&db_in_share, b"x").unwrap();
 
         // A saved setting resolves when there is no flag and no env override.
-        let saved = DbSettings { db_path: Some(db_in_share.display().to_string()) };
+        let saved = DbSettings {
+            db_path: Some(db_in_share.display().to_string()),
+            ..Default::default()
+        };
         let text = serde_json::to_string(&saved).unwrap();
         let parsed: DbSettings = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.db_path.as_deref(), Some(db_in_share.to_str().unwrap()));

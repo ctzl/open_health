@@ -1467,6 +1467,17 @@ pub async fn serve(
             db.display(),
         ),
     );
+    // Shared-database contract (docs/clients.md): the LAN share is
+    // authoritative because it lives on the always-on server, so pull BEFORE
+    // the first open and work on the local mirror. A failed pull must not
+    // brick the dashboard: serve the last local mirror and say so plainly —
+    // the push conflict check keeps a stale mirror from trampling newer work.
+    {
+        let settings = crate::db_settings::read_settings();
+        if crate::db_sync::configured(&settings.smb) {
+            db_pull_now(&db);
+        }
+    }
     // Ctrl+C gets an end entry before the process goes. A hard kill
     // (taskkill /F, Stop-Process) can log nothing — a start with no matching
     // end is how those read in the log.
@@ -1724,6 +1735,8 @@ async fn handle(
             | ("POST", "/api/feature")
             | ("POST", "/api/ring-key")
             | ("POST", "/api/settings")
+            | ("POST", "/api/db/pull")
+            | ("POST", "/api/db/push")
             | ("GET", "/api/ring-key")
             | ("POST", "/api/dna/fetch")
             | ("POST", "/api/blood/import-dir")
@@ -2169,6 +2182,18 @@ async fn handle(
                     "saved": saved.db_path,
                     "settings_file": crate::db_settings::settings_path().display().to_string(),
                     "discovered": discovered,
+                    // Shared-database mode (docs/clients.md). The password is
+                    // never sent to the browser — only whether one is stored.
+                    "shared_mode": crate::db_sync::configured(&saved.smb),
+                    "server_fp": saved.server_fp,
+                    "smb": {
+                        "enabled": saved.smb.enabled,
+                        "host": saved.smb.host,
+                        "share": saved.smb.share,
+                        "file": saved.smb.file,
+                        "user": saved.smb.user,
+                        "password_set": !saved.smb.password.is_empty(),
+                    },
                 }),
             )
             .await
@@ -2176,36 +2201,70 @@ async fn handle(
         ("POST", "/api/settings") => {
             let req =
                 serde_json::from_str::<Value>(body.trim_end_matches('\0')).unwrap_or(Value::Null);
-            let want = req["path"].as_str().unwrap_or("").trim().to_string();
-            let settings = if want.is_empty() {
-                // "use the defaults" — drop the saved override.
-                crate::db_settings::DbSettings { db_path: None }
-            } else {
-                let p = Path::new(&want);
-                if p.extension().and_then(|e| e.to_str()) != Some("db") &&
-                    p.extension().and_then(|e| e.to_str()) != Some("DB")
+            let mut settings = crate::db_settings::read_settings();
+            // The `smb` object is optional here; when present it replaces the
+            // stored section (an omitted password field keeps the stored one).
+            // Changing any structural field clears the last-seen share
+            // fingerprint — same rule as the phone: a new target means the
+            // next start pulls fresh.
+            if let Some(new_smb) = req.get("smb").filter(|s| s.is_object()) {
+                let old = settings.smb.clone();
+                let mut ns = crate::db_sync::SmbSettings::default();
+                ns.enabled = new_smb["enabled"].as_bool().unwrap_or(false);
+                ns.host = new_smb["host"].as_str().unwrap_or("").trim().to_string();
+                ns.share = new_smb["share"].as_str().unwrap_or("").trim().to_string();
+                ns.file = new_smb["file"].as_str().unwrap_or("").trim().to_string();
+                ns.user = new_smb["user"].as_str().unwrap_or("").trim().to_string();
+                ns.password = match new_smb.get("password").and_then(|p| p.as_str()) {
+                    Some(p) => p.to_string(),
+                    None => old.password.clone(),
+                };
+                if ns.enabled != old.enabled
+                    || ns.host != old.host
+                    || ns.share != old.share
+                    || ns.file != old.file
+                    || ns.user != old.user
                 {
-                    return json_resp(
-                        &mut sock,
-                        &json!({ "ok": false, "error": "the path must point at a .db file" }),
-                    )
-                    .await;
+                    settings.server_fp = None;
                 }
-                if !p.exists() {
-                    return json_resp(
-                        &mut sock,
-                        &json!({ "ok": false, "error": "no such file — pick one from the list, or sync a ring to it first" }),
-                    )
-                    .await;
+                settings.smb = ns;
+            }
+            if req.get("path").is_some() {
+                let want = req["path"].as_str().unwrap_or("").trim().to_string();
+                if want.is_empty() {
+                    // "use the defaults" — drop the saved override.
+                    settings.db_path = None;
+                } else {
+                    let p = Path::new(&want);
+                    if p.extension().and_then(|e| e.to_str()) != Some("db") &&
+                        p.extension().and_then(|e| e.to_str()) != Some("DB")
+                    {
+                        return json_resp(
+                            &mut sock,
+                            &json!({ "ok": false, "error": "the path must point at a .db file" }),
+                        )
+                        .await;
+                    }
+                    // In shared mode this path is the LOCAL working mirror and
+                    // may legitimately not exist yet — the first pull creates
+                    // it. Without shared mode it must exist to be usable.
+                    if !p.exists() && !crate::db_sync::configured(&settings.smb) {
+                        return json_resp(
+                            &mut sock,
+                            &json!({ "ok": false, "error": "no such file — pick one from the list, or sync a ring to it first" }),
+                        )
+                        .await;
+                    }
+                    settings.db_path = Some(want);
                 }
-                crate::db_settings::DbSettings { db_path: Some(want.clone()) }
-            };
+            }
             match crate::db_settings::write_settings(&settings) {
                 Ok(()) => json_resp(
                     &mut sock,
                     &json!({
                         "ok": true,
                         "path": settings.db_path,
+                        "shared_mode": crate::db_sync::configured(&settings.smb),
                         // The running server keeps its open database; the new
                         // location takes effect on the next launch.
                         "restart_required": true,
@@ -2218,6 +2277,52 @@ async fn handle(
                 )
                 .await,
             }
+        }
+        ("POST", "/api/db/pull") => {
+            // Manual pull (settings page button). Blocking network work off
+            // the async executor; the entry lands in /logs either way.
+            let dbp = db.clone();
+            let (label, detail) = tokio::task::spawn_blocking(move || db_pull_now(&dbp))
+                .await
+                .unwrap_or_else(|_| ("failed".to_string(), "pull task failed".to_string()));
+            json_resp(
+                &mut sock,
+                &json!({ "ok": matches!(label.as_str(), "ok" | "skipped"), "outcome": label, "detail": detail }),
+            )
+            .await
+        }
+        ("POST", "/api/db/push") => {
+            let dbp = db.clone();
+            let outcome = tokio::task::spawn_blocking(move || db_push_now(&dbp))
+                .await
+                .unwrap_or_else(|_| ("failed".to_string(), "push task failed".to_string()));
+            json_resp(
+                &mut sock,
+                &json!({ "ok": matches!(outcome.0.as_str(), "ok" | "skipped"), "outcome": outcome.0, "detail": outcome.1 }),
+            )
+            .await
+        }
+        ("GET", "/api/db/status") => {
+            // Where things stand; the remote stat touches the network, which
+            // is why this is a separate endpoint from /api/settings.
+            let settings = crate::db_settings::read_settings();
+            let configured = crate::db_sync::configured(&settings.smb);
+            let remote = if configured {
+                let r = crate::db_sync::remote_file(&settings.smb);
+                json!({ "path": r.display().to_string(), "fp": crate::db_sync::fingerprint(&r) })
+            } else {
+                Value::Null
+            };
+            json_resp(
+                &mut sock,
+                &json!({
+                    "configured": configured,
+                    "local": { "path": db.display().to_string(), "fp": crate::db_sync::fingerprint(&db) },
+                    "remote": remote,
+                    "seen": settings.server_fp,
+                }),
+            )
+            .await
         }
         ("GET", "/api/summary") => {
             // building the summary shells out to torch models → off the async
@@ -3075,6 +3180,49 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: R) -> std::thread::JoinHa
     })
 }
 
+/// Pull the share onto the local mirror (docs/clients.md) — used at startup
+/// AND by the settings page button, so /logs reads the same either way.
+/// Returns (label, detail) for the JSON caller; logs the activity entry.
+fn db_pull_now(db: &Path) -> (String, String) {
+    let mut settings = crate::db_settings::read_settings();
+    if !crate::db_sync::configured(&settings.smb) {
+        return ("failed".into(), "no shared database configured".into());
+    }
+    if let Err(e) = crate::db_sync::ensure_session(&settings.smb) {
+        log_activity("db", "failed", &format!("db pull skipped: {e}"));
+        return ("failed".into(), e);
+    }
+    let (outcome, new_fp) = crate::db_sync::pull(&settings.smb, db, settings.server_fp.as_deref());
+    log_activity("db", outcome.label(), &format!("db pull: {}", outcome.detail()));
+    if let Some(fp) = new_fp {
+        settings.server_fp = Some(fp);
+        let _ = crate::db_settings::write_settings(&settings);
+    }
+    (outcome.label().to_string(), outcome.detail())
+}
+
+/// Publish the local mirror to the share (docs/clients.md): snapshot + upload,
+/// refused if the remote moved since our last pull. No-op and silent when no
+/// share is configured; every other case gets a /logs entry.
+fn db_push_now(local: &Path) -> (String, String) {
+    let mut settings = crate::db_settings::read_settings();
+    if !crate::db_sync::configured(&settings.smb) {
+        return ("skipped".into(), "no shared database configured".into());
+    }
+    if let Err(e) = crate::db_sync::ensure_session(&settings.smb) {
+        log_activity("db", "failed", &format!("db push skipped: {e}"));
+        return ("failed".into(), e);
+    }
+    let (outcome, new_fp) =
+        crate::db_sync::push(&settings.smb, local, settings.server_fp.as_deref());
+    log_activity("db", outcome.label(), &format!("db push: {}", outcome.detail()));
+    if let Some(fp) = new_fp {
+        settings.server_fp = Some(fp);
+        let _ = crate::db_settings::write_settings(&settings);
+    }
+    (outcome.label().to_string(), outcome.detail())
+}
+
 fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Result<String> {
     // Mark the db as mid-write for the whole transfer (all retries): summary
     // rebuilds defer until it ends — one rebuild against final data (warm_summaries)
@@ -3175,6 +3323,11 @@ fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Res
                     clip(&stdout_text, 4000),
                 ),
             );
+            // Shared-database contract: a successful sync publishes to the
+            // share (docs/clients.md). Never changes the sync result: a
+            // conflict refusal means another client published first, and the
+            // next start's pull recovers — the server stays authoritative.
+            db_push_now(db);
             return Ok(stdout_text.lines().last().unwrap_or("synced").trim().to_string());
         }
 
