@@ -513,18 +513,42 @@ pub fn push_file(remote: &Path, local: &Path, stored_fp: Option<&str>) -> (Outco
 }
 
 /// Best-effort publish after `oura sync` — never fails the sync itself, and
-/// prints one line so the CLI user sees what happened to the share.
-pub fn publish_after_cli_sync(local: &Path) {
+/// prints one line so the CLI user sees what happened to the share. Returns
+/// true when the push was REFUSED (another client published mid-sync), so the
+/// caller can re-pull and resume instead of leaving fresh ring data stranded
+/// locally until some later start.
+pub fn publish_after_cli_sync(local: &Path) -> bool {
+    let mut settings = crate::db_settings::read_settings();
+    if !configured(&settings.smb) {
+        return false;
+    }
+    if let Err(e) = ensure_session(&settings.smb) {
+        eprintln!("db push: share unreachable: {e}");
+        return false;
+    }
+    let (outcome, new_fp) = push(&settings.smb, local, settings.server_fp.as_deref());
+    eprintln!("db push: {} — {}", outcome.label(), outcome.detail());
+    if let Some(fp) = new_fp {
+        settings.server_fp = Some(fp);
+        let _ = crate::db_settings::write_settings(&settings);
+    }
+    matches!(outcome, Outcome::Conflict(_))
+}
+
+/// Re-pull the share into the local mirror (the recovery half of a refused
+/// push). The sync cursor travels inside the pulled file, so a subsequent
+/// `sync` resumes exactly where the authoritative lineage ended.
+pub fn repull_after_refusal(local: &Path) {
     let mut settings = crate::db_settings::read_settings();
     if !configured(&settings.smb) {
         return;
     }
     if let Err(e) = ensure_session(&settings.smb) {
-        eprintln!("db push: share unreachable: {e}");
+        eprintln!("db pull: share unreachable: {e}");
         return;
     }
-    let (outcome, new_fp) = push(&settings.smb, local, settings.server_fp.as_deref());
-    eprintln!("db push: {} — {}", outcome.label(), outcome.detail());
+    let (outcome, new_fp) = pull(&settings.smb, local, settings.server_fp.as_deref());
+    eprintln!("db pull: {} — {}", outcome.label(), outcome.detail());
     if let Some(fp) = new_fp {
         settings.server_fp = Some(fp);
         let _ = crate::db_settings::write_settings(&settings);

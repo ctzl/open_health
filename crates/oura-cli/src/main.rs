@@ -667,9 +667,17 @@ async fn main() -> Result<()> {
         Command::Sync { no_sync_time, .. } => {
             cmd_sync(&cli, &key, !*no_sync_time).await?;
             // Shared-database contract: a successful ring sync publishes (a
-            // no-op when no share is configured). A conflict refusal is safe
-            // and visible; the next start's pull recovers.
-            db_sync::publish_after_cli_sync(cli.db());
+            // no-op when no share is configured). A conflict refusal is not
+            // the end: another client published mid-sync, so re-pull their
+            // state (the cursor travels with the file) and resume the sync
+            // once — the drain re-opens at the authoritative point and the
+            // second push carries the real data. Never loops twice.
+            if db_sync::publish_after_cli_sync(cli.db()) {
+                eprintln!("db push refused — re-pulling and resuming the sync");
+                db_sync::repull_after_refusal(cli.db());
+                cmd_sync(&cli, &key, !*no_sync_time).await?;
+                db_sync::publish_after_cli_sync(cli.db());
+            }
             Ok(())
         }
         Command::Db { action } => cmd_db(&cli, action).await,
