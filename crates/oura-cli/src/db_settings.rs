@@ -70,8 +70,10 @@ pub fn write_settings(settings: &DbSettings) -> Result<()> {
     })
 }
 
-/// Paths worth offering on the settings page: the historical locations and the
-/// known network shares, listing `*.db` where a directory is reachable.
+/// Paths worth offering on the settings page: the historical locations plus
+/// any network share this machine already has a session for — enumerated
+/// live from the Windows redirector, so nothing about a particular LAN is
+/// hardcoded into the shipped code.
 pub fn discover_dbs() -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut dirs: Vec<(String, PathBuf)> = vec![
@@ -81,19 +83,48 @@ pub fn discover_dbs() -> Vec<(String, String)> {
             repo_root().parent().map(|p| p.join("open_oura")).unwrap_or_default(),
         ),
     ];
-    for share in ["Y:\\Oura", "\\\\192.0.2.10\\share\\Oura"] {
-        dirs.push((format!("network share {share}"), PathBuf::from(share)));
+    // `net use` rows look like:  OK   Y:   \\host\share
+    // (drive letters and bare UNC connections both appear).
+    if let Ok(out) = std::process::Command::new("net").arg("use").output() {
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        for line in text.lines() {
+            let unc = line
+                .split_whitespace()
+                .find(|t| t.starts_with("\\\\") && t.matches('\\').count() == 3);
+            let Some(unc) = unc else { continue };
+            let unc = unc.trim_end_matches(['\\']);
+            dirs.push((format!("network share {unc}"), PathBuf::from(unc)));
+            // The mapped drive letter for the same share, when present.
+            let drive = line.split_whitespace().find(|t| {
+                t.len() == 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic()
+            });
+            if let Some(drive) = drive {
+                dirs.push((format!("network share {drive}"), PathBuf::from(drive)));
+            }
+        }
     }
     for (label, dir) in dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let network = label.starts_with("network share");
         for entry in rd.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("db") {
                 found.push((label.clone(), p.display().to_string()));
+            } else if network && p.is_dir() {
+                // Share roots usually hold subfolders (`Oura/oura.db`).
+                if let Ok(rd2) = std::fs::read_dir(&p) {
+                    for e2 in rd2.flatten() {
+                        let p2 = e2.path();
+                        if p2.extension().and_then(|e| e.to_str()) == Some("db") {
+                            found.push((label.clone(), p2.display().to_string()));
+                        }
+                    }
+                }
             }
         }
     }
     found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.dedup_by(|a, b| a.1 == b.1);
     found
 }
 

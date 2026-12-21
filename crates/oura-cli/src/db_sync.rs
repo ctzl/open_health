@@ -33,7 +33,7 @@ use std::path::PathBuf;
 pub struct SmbSettings {
     #[serde(default)]
     pub enabled: bool,
-    /// Server name or IP, e.g. "192.0.2.10".
+    /// Server name or IP, e.g. "192.0.2.10" (a documentation-range example).
     #[serde(default)]
     pub host: String,
     /// Share name, e.g. "share".

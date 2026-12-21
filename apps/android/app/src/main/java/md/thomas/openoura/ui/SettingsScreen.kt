@@ -73,8 +73,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                     "Enable the LAN share to keep the authoritative `oura.db` on your " +
                     "server (SMB): the app downloads it when it opens, and uploads a " +
                     "consistent snapshot after every ring sync — the same file the " +
-                    "desktop dashboard uses (e.g. \\\\192.0.2.10\\share\\Oura, mapped " +
-                    "as Y:\\Oura there).",
+                    "desktop dashboard uses; its settings page asks for the same " +
+                    "host, share and path.",
                 fontFamily = Obs.prose, fontSize = 14.sp, color = colors.ink2,
             )
 
@@ -99,7 +99,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
 
             Rule("server")
-            Field("host", host, { host = it }, "192.0.2.10")
+            Field("host", host, { host = it }, "192.0.2.10 or a server name")
             Field("share", share, { share = it }, "share")
             Field("path in share", file, { file = it }, "Oura/oura.db")
             Field("user", user, { user = it }, "guest")
