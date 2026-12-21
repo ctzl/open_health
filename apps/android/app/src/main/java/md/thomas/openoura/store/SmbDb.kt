@@ -185,8 +185,19 @@ object SmbDb {
             File(context.filesDir, DB.FILE + "-shm").delete()
             local.delete()
             if (!tmp.renameTo(local)) {
-                return Outcome.Failed("could not install the downloaded database")
+                // rename() fails when the target is still held open by a concurrent
+                // core call (the UI renders a summary while the user pulls). A stream
+                // copy installs over an open target regardless; the old inode keeps
+                // serving that reader until it closes.
+                tmp.inputStream().use { input ->
+                    local.outputStream().use { out -> input.copyTo(out) }
+                }
+                if (local.length() != downloaded) {
+                    local.delete()
+                    return Outcome.Failed("could not install the downloaded database")
+                }
             }
+            tmp.delete()
             SummaryCache.clear(context)
             Prefs.of(context).edit().putString(PREF_SERVER_FP, fp).apply()
             log("smb", "pull: downloaded ${downloaded / 1024} KiB (fp $fp)")

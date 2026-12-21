@@ -1587,6 +1587,18 @@ public func researchExport(dbPath: String, startUnix: Double, endUnix: Double, s
 })
 }
 /**
+ * Ring serials registered in this database — the feed for a client-side ring
+ * picker when a DB holds more than one ring (see [`summary_json`]).
+ * Returns `{ "serials": ["…"] }`, or `{ "error": "…" }`.
+ */
+public func ringSerialsJson(dbPath: String) -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_oura_core_fn_func_ring_serials_json(
+        FfiConverterString.lower(dbPath),$0
+    )
+})
+}
+/**
  * HRV RMSSD (ms) over inter-beat intervals — the shared `oura-analysis` algorithm,
  * reachable natively. Returns -1 when the input is too short.
  */
@@ -1609,11 +1621,12 @@ public func rmssd(ibiMs: [UInt16]) -> Double {
  *
  * Returns the summary JSON string, or `{ "error": "…" }`.
  */
-public func summaryJson(dbPath: String, tzOffset: Int64) -> String {
+public func summaryJson(dbPath: String, tzOffset: Int64, serial: String?) -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_oura_core_fn_func_summary_json(
         FfiConverterString.lower(dbPath),
-        FfiConverterInt64.lower(tzOffset),$0
+        FfiConverterInt64.lower(tzOffset),
+        FfiConverterOptionString.lower(serial),$0
     )
 })
 }
@@ -1660,10 +1673,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_research_export() != 56017) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_func_ring_serials_json() != 667) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_func_rmssd() != 51404) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_func_summary_json() != 27782) {
+    if (uniffi_oura_core_checksum_func_summary_json() != 12791) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {

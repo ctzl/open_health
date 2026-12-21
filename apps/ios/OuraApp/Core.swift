@@ -61,7 +61,7 @@ enum Core {
         // sub-hour zones like IST +5:30).
         let secs = TimeZone.current.secondsFromGMT()
         let tzOffset = Int64((Double(secs) / 3600).rounded())
-        let json = summaryJson(dbPath: path, tzOffset: tzOffset)
+        let json = summaryJson(dbPath: path, tzOffset: tzOffset, serial: nil)
         guard let data = json.data(using: .utf8) else { return Summary(error: "decode failed") }
         do { return try JSONDecoder().decode(Summary.self, from: data) }
         catch {

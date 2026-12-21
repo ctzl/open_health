@@ -127,7 +127,7 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
             onBack = { route = Route.Home },
         )
 
-        Route.Settings -> SettingsScreen(onBack = { route = Route.Home })
+        Route.Settings -> SettingsScreen(vm = vm, onBack = { route = Route.Home })
 
         Route.Sync -> SyncScreen(
             ring = ring,

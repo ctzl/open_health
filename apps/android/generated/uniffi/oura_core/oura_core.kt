@@ -799,6 +799,8 @@ internal open class UniffiVTableCallbackInterfaceSyncProgressListener(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -858,9 +860,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_oura_core_fn_func_research_export(`dbPath`: RustBuffer.ByValue,`startUnix`: Double,`endUnix`: Double,`streams`: RustBuffer.ByValue,`tzOffsetHours`: Double,`outDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_oura_core_fn_func_ring_serials_json(`dbPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_oura_core_fn_func_rmssd(`ibiMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Double
-    fun uniffi_oura_core_fn_func_summary_json(`dbPath`: RustBuffer.ByValue,`tzOffset`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_oura_core_fn_func_summary_json(`dbPath`: RustBuffer.ByValue,`tzOffset`: Long,`serial`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun ffi_oura_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -992,6 +996,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_oura_core_checksum_func_research_export(
     ): Short
+    fun uniffi_oura_core_checksum_func_ring_serials_json(
+    ): Short
     fun uniffi_oura_core_checksum_func_rmssd(
     ): Short
     fun uniffi_oura_core_checksum_func_summary_json(
@@ -1056,10 +1062,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_oura_core_checksum_func_research_export() != 56017.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_oura_core_checksum_func_ring_serials_json() != 667.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_oura_core_checksum_func_rmssd() != 51404.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_oura_core_checksum_func_summary_json() != 27782.toShort()) {
+    if (lib.uniffi_oura_core_checksum_func_summary_json() != 12791.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_oura_core_checksum_method_ringsession_cancel() != 11635.toShort()) {
@@ -2490,6 +2499,20 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     
 
         /**
+         * Ring serials registered in this database — the feed for a client-side ring
+         * picker when a DB holds more than one ring (see [`summary_json`]).
+         * Returns `{ "serials": ["…"] }`, or `{ "error": "…" }`.
+         */ fun `ringSerialsJson`(`dbPath`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_oura_core_fn_func_ring_serials_json(
+        FfiConverterString.lower(`dbPath`),_status)
+}
+    )
+    }
+    
+
+        /**
          * HRV RMSSD (ms) over inter-beat intervals — the shared `oura-analysis` algorithm,
          * reachable natively. Returns -1 when the input is too short.
          */ fun `rmssd`(`ibiMs`: List<kotlin.UShort>): kotlin.Double {
@@ -2513,11 +2536,11 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          * of the dashboard — with model fields null until the torch runner is wired.
          *
          * Returns the summary JSON string, or `{ "error": "…" }`.
-         */ fun `summaryJson`(`dbPath`: kotlin.String, `tzOffset`: kotlin.Long): kotlin.String {
+         */ fun `summaryJson`(`dbPath`: kotlin.String, `tzOffset`: kotlin.Long, `serial`: kotlin.String?): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_oura_core_fn_func_summary_json(
-        FfiConverterString.lower(`dbPath`),FfiConverterLong.lower(`tzOffset`),_status)
+        FfiConverterString.lower(`dbPath`),FfiConverterLong.lower(`tzOffset`),FfiConverterOptionalString.lower(`serial`),_status)
 }
     )
     }

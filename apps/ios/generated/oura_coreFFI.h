@@ -377,6 +377,11 @@ RustBuffer uniffi_oura_core_fn_func_quick_summary_json(RustBuffer db_path, RustC
 RustBuffer uniffi_oura_core_fn_func_research_export(RustBuffer db_path, double start_unix, double end_unix, RustBuffer streams, double tz_offset_hours, RustBuffer out_dir, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RING_SERIALS_JSON
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RING_SERIALS_JSON
+RustBuffer uniffi_oura_core_fn_func_ring_serials_json(RustBuffer db_path, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RMSSD
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RMSSD
 double uniffi_oura_core_fn_func_rmssd(RustBuffer ibi_ms, RustCallStatus *_Nonnull out_status
@@ -384,7 +389,7 @@ double uniffi_oura_core_fn_func_rmssd(RustBuffer ibi_ms, RustCallStatus *_Nonnul
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_SUMMARY_JSON
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_SUMMARY_JSON
-RustBuffer uniffi_oura_core_fn_func_summary_json(RustBuffer db_path, int64_t tz_offset, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_oura_core_fn_func_summary_json(RustBuffer db_path, int64_t tz_offset, RustBuffer serial, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_OURA_CORE_RUSTBUFFER_ALLOC
@@ -718,6 +723,12 @@ uint16_t uniffi_oura_core_checksum_func_quick_summary_json(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RESEARCH_EXPORT
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RESEARCH_EXPORT
 uint16_t uniffi_oura_core_checksum_func_research_export(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RING_SERIALS_JSON
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RING_SERIALS_JSON
+uint16_t uniffi_oura_core_checksum_func_ring_serials_json(void
     
 );
 #endif

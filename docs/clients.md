@@ -23,6 +23,12 @@ web calls it in `dashboard.rs`; iOS and Android call it through `oura-core`'s `s
 FFI. The models are injected via the `ModelRunner` trait (web: `PythonRunner`; iOS and
 Android: `NoModelRunner` + their own on-device torch code).
 
+A DB can hold **more than one ring** (the shared SMB file does). `summary_json()` takes an
+optional serial and defers to `oura_summary::resolve_summary_serial`: omitted = auto-detect,
+which works only while the registry holds exactly one serial; with several it errors, and the
+client must choose. Android lists registered serials via `ring_serials_json()` and exposes a
+**ring picker in Settings**; iOS passes `nil` (its synced DB stays single-ring).
+
 The non-model math is the **ported ecore ground truth** from `crates/oura-analysis`
 (`ported::{spo2, temperature, metabolic, baseline}`): SpO₂ calibration, nightly skin
 temperature, Schofield BMR (→ `total_kcal`), Jackson VO₂max, steps→distance, and the

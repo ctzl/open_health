@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,9 +32,15 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import md.thomas.openoura.core.Core
 import md.thomas.openoura.store.Prefs
 import md.thomas.openoura.store.SmbDb
+import md.thomas.openoura.store.SummaryCache
 import md.thomas.openoura.store.Crypto
+
+/** Serial labels are long hex; the picker shows a memorable tail. */
+private fun truncate(serial: String): String =
+    if (serial.length <= 10) serial else serial.take(4) + "…" + serial.takeLast(4)
 
 /**
  * Settings: where this phone's database lives. Local (always the working copy)
@@ -42,7 +49,7 @@ import md.thomas.openoura.store.Crypto
  * start and pushes a consistent snapshot after each ring sync.
  */
 @Composable
-fun SettingsScreen(onBack: () -> Unit) {
+fun SettingsScreen(vm: SummaryViewModel, onBack: () -> Unit) {
     val colors = Obs.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -61,6 +68,9 @@ fun SettingsScreen(onBack: () -> Unit) {
     ) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var ring by remember { mutableStateOf(p.getString(Prefs.RING_SERIAL, "") ?: "") }
+    var rings by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(Unit) { rings = withContext(Dispatchers.IO) { Core.rings(context) } }
 
     Sheet("Settings", onBack) {
         Column(
@@ -130,6 +140,36 @@ fun SettingsScreen(onBack: () -> Unit) {
                 if (busy) (status ?: "…") else status ?: "",
                 fontFamily = Obs.mono, fontSize = 12.sp, color = colors.ink2,
             )
+
+            // Ring picker: a shared DB can hold more than one ring (docs/clients.md
+            // → resolve_summary_serial). Writing the pref immediately keeps this
+            // independent of the SMB "save" button above.
+            if (rings.size > 1 || ring.isNotEmpty()) {
+                Rule("ring")
+                Text(
+                    if (rings.size > 1)
+                        "This database holds ${rings.size} rings. Pick which one the app " +
+                        "describes; it is used for the summary immediately."
+                    else
+                        "The selected ring is used for the summary.",
+                    fontFamily = Obs.prose, fontSize = 13.sp, color = colors.ink2,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Action(if (ring.isEmpty()) "auto ✓" else "auto") {
+                        ring = ""; Prefs.of(context).edit().remove(Prefs.RING_SERIAL).apply()
+                        SummaryCache.clear(context); vm.reload()
+                        status = "auto (single-ring databases only)"
+                    }
+                    rings.forEach { serial ->
+                        Action(if (ring == serial) truncate(serial) + " ✓" else truncate(serial)) {
+                            ring = serial
+                            Prefs.of(context).edit().putString(Prefs.RING_SERIAL, serial).apply()
+                            SummaryCache.clear(context); vm.reload()
+                            status = "ring → ${truncate(serial)}"
+                        }
+                    }
+                }
+            }
 
             Text(
                 "Conflict rule: the server copy wins. If the share changed since this " +

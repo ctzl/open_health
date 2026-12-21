@@ -33,16 +33,32 @@ pub fn rmssd(ibi_ms: Vec<u16>) -> f64 {
 ///
 /// Returns the summary JSON string, or `{ "error": "…" }`.
 #[uniffi::export]
-pub fn summary_json(db_path: String, tz_offset: i64) -> String {
-    // The phone's DB holds one ring, so serial=None auto-detects it. If the app
-    // ever syncs two rings, add a serial parameter here and thread it through.
+pub fn summary_json(db_path: String, tz_offset: i64, serial: Option<String>) -> String {
+    // serial=None auto-detects a single-ring DB and errors when several rings share
+    // it (oura_summary::resolve_summary_serial) — clients then pick via
+    // [`ring_serials_json`] and pass the chosen serial here.
     match oura_summary::build_summary(
         std::path::Path::new(&db_path),
         tz_offset,
-        None,
+        serial.as_deref(),
         &oura_summary::NoModelRunner,
     ) {
         Ok(v) => v.to_string(),
+        Err(e) => json!({ "error": e.to_string() }).to_string(),
+    }
+}
+
+/// Ring serials registered in this database — the feed for a client-side ring
+/// picker when a DB holds more than one ring (see [`summary_json`]).
+/// Returns `{ "serials": ["…"] }`, or `{ "error": "…" }`.
+#[uniffi::export]
+pub fn ring_serials_json(db_path: String) -> String {
+    let _ = oura_store::storage::Store::migrate_if_writable(&db_path);
+    match oura_store::storage::Store::open_read_only(&db_path) {
+        Ok(store) => match store.device_serials() {
+            Ok(serials) => json!({ "serials": serials }).to_string(),
+            Err(e) => json!({ "error": e.to_string() }).to_string(),
+        },
         Err(e) => json!({ "error": e.to_string() }).to_string(),
     }
 }

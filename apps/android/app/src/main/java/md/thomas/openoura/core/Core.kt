@@ -5,7 +5,9 @@ import md.thomas.openoura.data.Summary
 import md.thomas.openoura.data.SummaryJson
 import md.thomas.openoura.store.DB
 import uniffi.oura_core.quickSummaryJson
+import uniffi.oura_core.ringSerialsJson
 import uniffi.oura_core.summaryJson
+import md.thomas.openoura.store.Prefs
 import java.util.TimeZone
 import kotlin.math.roundToLong
 
@@ -23,11 +25,26 @@ object Core {
     fun base(context: Context): Summary {
         val path = DB.readPath(context) // synced DB if present, else the seed
         val json = try {
-            summaryJson(path, tzOffsetHours())
+            summaryJson(path, tzOffsetHours(), Prefs.of(context)
+                .getString(Prefs.RING_SERIAL, "")?.takeIf { it.isNotBlank() })
         } catch (e: Throwable) {
             return Summary(error = "core call failed: ${e.message ?: e.toString()}")
         }
         return decode(json)
+    }
+
+    /**
+     * Ring serials registered in the local DB — feeds the Settings ring picker when
+     * a shared DB holds more than one ring. `{}`/error → empty list.
+     */
+    fun rings(context: Context): List<String> = try {
+        val out = ringSerialsJson(DB.readPath(context))
+        Regex("\"serials\"\\s*:\\s*\\[([^\\]]*)\\]").find(out)
+            ?.groupValues?.get(1)?.split(',')
+            ?.mapNotNull { m -> Regex("\"([^\"]+)\"").find(m)?.groupValues?.get(1) }
+            ?: emptyList()
+    } catch (e: Throwable) {
+        emptyList()
     }
 
     /** `{serials, device, event_counts, decoded_events}` — used by the diagnostics panel. */
