@@ -43,6 +43,11 @@ function renderStatus(s) {
     `share: ${one(s.remote)}`,
     `seen:  ${s.seen || "(never — Pull will fetch the server copy)"}`,
   ];
+  if (s.remote && typeof s.remote.journals === "number") {
+    lines.push(s.remote.journals
+      ? `journals: ${s.remote.journals} delta file(s) beside the base — Compact folds them in`
+      : "journals: none pending");
+  }
   if (s.remote && s.remote.fp && s.seen === s.remote.fp && s.local && s.local.fp === s.remote.fp) {
     lines.push("in sync");
   } else if (s.remote && s.remote.fp && s.seen !== s.remote.fp) {
@@ -163,6 +168,7 @@ $("st-reset").addEventListener("click", () => save(true));
 $("st-check").addEventListener("click", loadStatus);
 $("st-pull").addEventListener("click", () => act("pull"));
 $("st-push").addEventListener("click", () => act("push"));
+$("st-compact").addEventListener("click", () => act("compact"));
 document.querySelectorAll('input[name="st-mode"]').forEach((radio) =>
   radio.addEventListener("change", () => {
     setMode(radio.value);

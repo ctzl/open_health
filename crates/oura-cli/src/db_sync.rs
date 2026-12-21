@@ -137,7 +137,7 @@ pub fn load_manifest(path: &Path) -> Option<SyncManifest> {
     Some(m)
 }
 
-fn save_manifest(path: &Path, m: &SyncManifest) {
+pub(crate) fn save_manifest(path: &Path, m: &SyncManifest) {
     if let Ok(text) = serde_json::to_string(m) {
         let _ = std::fs::write(path, text);
     }
@@ -774,6 +774,26 @@ pub fn prune_journals(s: &SmbSettings, names: &[String]) -> usize {
         }
     }
     removed
+}
+
+/// Fold every journal into the SHARE's base file in place, merging all the
+/// partial records into the main database. This differs from the pull/push
+/// prune rule on purpose: there a client may only delete journals it folded
+/// into the base IT publishes, but here the merge lands directly on the
+/// authoritative base — so every journal that applied cleanly is redundant
+/// immediately and gets deleted. Journals that fail to apply stay on the
+/// share for the next retry (apply_journal is idempotent, so a partial
+/// compact is always safe). Maintenance for whoever can reach the base — the
+/// webapp runs it on explicit request, never on a timer.
+pub fn compact_base(s: &SmbSettings) -> JournalRun {
+    apply_journals(s, &remote_file(s))
+}
+
+/// How many delta journals are currently waiting beside the base. The
+/// settings page shows this next to the compact button so the maintenance
+/// op has a visible before/after.
+pub fn journal_count(s: &SmbSettings) -> usize {
+    list_journals(&remote_file(s)).len()
 }
 
 /// Re-pull the share into the local mirror (the recovery half of a refused

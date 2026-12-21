@@ -1737,6 +1737,7 @@ async fn handle(
             | ("POST", "/api/settings")
             | ("POST", "/api/db/pull")
             | ("POST", "/api/db/push")
+            | ("POST", "/api/db/compact")
             | ("GET", "/api/ring-key")
             | ("POST", "/api/dna/fetch")
             | ("POST", "/api/blood/import-dir")
@@ -2302,6 +2303,17 @@ async fn handle(
             )
             .await
         }
+        ("POST", "/api/db/compact") => {
+            let dbp = db.clone();
+            let outcome = tokio::task::spawn_blocking(move || db_compact_now(&dbp))
+                .await
+                .unwrap_or_else(|_| ("failed".to_string(), "compact task failed".to_string()));
+            json_resp(
+                &mut sock,
+                &json!({ "ok": outcome.0 == "ok", "outcome": outcome.0, "detail": outcome.1 }),
+            )
+            .await
+        }
         ("GET", "/api/db/status") => {
             // Where things stand; the remote stat touches the network, which
             // is why this is a separate endpoint from /api/settings.
@@ -2309,7 +2321,11 @@ async fn handle(
             let configured = crate::db_sync::configured(&settings.smb);
             let remote = if configured {
                 let r = crate::db_sync::remote_file(&settings.smb);
-                json!({ "path": r.display().to_string(), "fp": crate::db_sync::fingerprint(&r) })
+                json!({
+                    "path": r.display().to_string(),
+                    "fp": crate::db_sync::fingerprint(&r),
+                    "journals": crate::db_sync::journal_count(&settings.smb),
+                })
             } else {
                 Value::Null
             };
@@ -3285,6 +3301,52 @@ fn db_push_now(local: &Path) -> (String, String) {
     // report is the refusal; db_pull_now on this side would silently discard
     // the ring rows the sync just wrote.
     (outcome.label().to_string(), outcome.detail())
+}
+
+/// Fold every pending delta journal into the share's base database (the
+/// "combine all partial records into the main .db" maintenance op). Journals
+/// that apply cleanly are deleted from the share in the same call; failed
+/// ones stay for a retry. The base changed, so its chunk manifest is
+/// re-published — otherwise every client's next pull would pay a full copy.
+fn db_compact_now(_db: &Path) -> (String, String) {
+    let mut settings = crate::db_settings::read_settings();
+    if !crate::db_sync::configured(&settings.smb) {
+        return ("failed".into(), "no shared database configured".into());
+    }
+    if let Err(e) = crate::db_sync::ensure_session(&settings.smb) {
+        log_activity("db", "failed", &format!("db compact skipped: {e}"));
+        return ("failed".into(), e);
+    }
+    let jr = crate::db_sync::compact_base(&settings.smb);
+    let removed = if jr.applied.is_empty() {
+        0
+    } else {
+        crate::db_sync::prune_journals(&settings.smb, &jr.applied)
+    };
+    if jr.rows > 0 || !jr.applied.is_empty() {
+        // Re-publish the manifest of the base we just rewrote, and record
+        // its new fingerprint so a later push from this client does not
+        // read its OWN compaction as someone else moving the share.
+        let base = crate::db_sync::remote_file(&settings.smb);
+        if let Some(mut m) = crate::db_sync::compute_manifest(&base) {
+            if let Some(fp) = crate::db_sync::fingerprint(&base) {
+                m.fp = fp.clone();
+                settings.server_fp = Some(fp);
+            }
+            crate::db_sync::save_manifest(&crate::db_sync::sync_manifest_path(&base), &m);
+        }
+        let _ = crate::db_settings::write_settings(&settings);
+    }
+    let ok = jr.errors.is_empty();
+    let detail = format!(
+        "folded {} rows from {} journal(s), removed {} file(s){}",
+        jr.rows,
+        jr.applied.len(),
+        removed,
+        if jr.errors.is_empty() { String::new() } else { format!(" — {} still pending", jr.errors.join("; ")) },
+    );
+    log_activity("db", if ok { "ok" } else { "failed" }, &format!("db compact: {detail}"));
+    (if ok { "ok".into() } else { "partial".into() }, detail)
 }
 
 fn run_sync(db: &Path, name: &str, serial: &str, key_file: Option<&Path>) -> Result<String> {
