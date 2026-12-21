@@ -67,10 +67,23 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
      *  live pass = restart. */
     fun reload() {
         val app = getApplication<Application>()
+        // The identity probe reads the db — take the gate if free (tryLock, never
+        // block the caller thread); if it is busy something IS actively working on
+        // the db, and a live pass means the re-trigger is noise.
+        val gate = md.thomas.openoura.DbGate.lock
+        val held = gate.tryLock()
         val inputs = try {
-            EventStore.Windowed(DB.readPath(app)).use { it.maxRowKey()?.first }
+            if (held) EventStore.Windowed(DB.readPath(app)).use { it.maxRowKey()?.first }
+            else null
         } catch (_: Exception) {
             null
+        } finally {
+            if (held) gate.unlock(owner = null)
+        }
+        if (inputs == null && !held && job?.isActive == true) {
+            log("models",
+                "reload skipped — the db is busy with an active pass on this data")
+            return
         }
         if (inputs != null && inputs == activeInputs && job?.isActive == true) {
             log("models",
@@ -84,7 +97,14 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
         job = viewModelScope.launch {
             loading = true
             try {
-                val base = withContext(Dispatchers.IO) { Core.base(app) }
+                val base = withContext(Dispatchers.IO) {
+                    // DbGate: Core.base reads the db through the native connection,
+                    // and a concurrent sync — which CHECKPOINTS/TRUNCATEs the WAL
+                    // after its inserts — can yank a WAL mapping out from under it.
+                    // That race SIGBUSed inside liboura_core at 17:04 (the read
+                    // side of the same discipline that gates sync's writes).
+                    md.thomas.openoura.DbGate.lock.withLock { Core.base(app) }
+                }
                 if (mine != generation) return@launch
                 if (base.error != null) {
                     log("core", "summary error: ${base.error}")
