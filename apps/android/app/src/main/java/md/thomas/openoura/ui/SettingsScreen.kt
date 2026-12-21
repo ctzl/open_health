@@ -185,7 +185,10 @@ fun SettingsScreen(vm: SummaryViewModel, onBack: () -> Unit) {
 private fun describe(o: SmbDb.Outcome): String = when (o) {
     is SmbDb.Outcome.Disabled -> "share disabled or incomplete — fill host, share, path"
     is SmbDb.Outcome.Skipped -> "skipped: ${o.why}"
-    is SmbDb.Outcome.Pulled -> "pulled ${(o.bytes + 512) / 1024} KiB"
+    is SmbDb.Outcome.Pulled -> if (o.delta)
+            "pulled ${(o.wire + 512) / 1024} KiB delta of ${(o.bytes + 512) / 1024} KiB"
+        else
+            "pulled ${(o.bytes + 512) / 1024} KiB"
     is SmbDb.Outcome.Pushed -> "pushed ${(o.bytes + 512) / 1024} KiB"
     is SmbDb.Outcome.Conflict -> "conflict: ${o.why}"
     is SmbDb.Outcome.Failed -> "failed: ${o.error}"
