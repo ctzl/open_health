@@ -95,11 +95,21 @@ pub fn discover_dbs() -> Vec<(String, String)> {
             let unc = unc.trim_end_matches(['\\']);
             dirs.push((format!("network share {unc}"), PathBuf::from(unc)));
             // The mapped drive letter for the same share, when present.
-            let drive = line.split_whitespace().find(|t| {
-                t.len() == 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic()
-            });
+            // Note the trailing separator: "Y:" alone is a drive-relative
+            // path in Windows ("Y:Oura" != "Y:\Oura").
+            let drive = line
+                .split_whitespace()
+                .find(|t| {
+                    t.len() == 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic()
+                })
+                .map(|d| d.to_string());
             if let Some(drive) = drive {
-                dirs.push((format!("network share {drive}"), PathBuf::from(drive)));
+                let label = if drive.len() == 2 {
+                    format!("network share {drive}\\ ({unc})")
+                } else {
+                    format!("network share {unc}")
+                };
+                dirs.push((label, PathBuf::from(format!("{drive}\\"))));
             }
         }
     }
@@ -108,14 +118,24 @@ pub fn discover_dbs() -> Vec<(String, String)> {
         let network = label.starts_with("network share");
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("db") {
+            let is_oura = p
+                .file_name()
+                .map(|n| n.eq_ignore_ascii_case("oura.db"))
+                .unwrap_or(false);
+            if p.extension().and_then(|e| e.to_str()) == Some("db") && (!network || is_oura) {
                 found.push((label.clone(), p.display().to_string()));
             } else if network && p.is_dir() {
                 // Share roots usually hold subfolders (`Oura/oura.db`).
+                // Network scans offer only `oura.db` — a share root is full
+                // of unrelated .db files (Thumbs.db, app caches).
                 if let Ok(rd2) = std::fs::read_dir(&p) {
                     for e2 in rd2.flatten() {
                         let p2 = e2.path();
-                        if p2.extension().and_then(|e| e.to_str()) == Some("db") {
+                        if p2
+                            .file_name()
+                            .map(|n| n.eq_ignore_ascii_case("oura.db"))
+                            .unwrap_or(false)
+                        {
                             found.push((label.clone(), p2.display().to_string()));
                         }
                     }
