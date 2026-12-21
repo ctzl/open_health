@@ -625,7 +625,11 @@ object SmbDb {
             // here or on the desktop — fails with a sharing violation until that
             // session dies (observed twice: 101 MB of orphaned upload bytes).
             val uploadName = "${cfg.file}.upload-${System.nanoTime().toString(36)}"
-            val targetName = cfg.file.substringAfterLast('/')
+            // smbj resolves a rename target from the SHARE ROOT, not from the
+            // directory of the open handle: the full path is required, or the
+            // finished file lands beside the base instead of on top of it
+            // (a root-level oura.db from every phone push was this bug).
+            val targetName = cfg.file
             var uploaded = 0L
             snap.inputStream().use { ins ->
                 disk.openFile(
