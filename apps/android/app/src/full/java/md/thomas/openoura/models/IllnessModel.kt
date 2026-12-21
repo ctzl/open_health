@@ -1,9 +1,6 @@
 package md.thomas.openoura.models
 
 import android.content.Context
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import md.thomas.openoura.data.EventStore
 import md.thomas.openoura.data.IllnessBiomarker
 import md.thomas.openoura.data.IllnessResult
@@ -49,12 +46,11 @@ object IllnessModel {
     fun run(
         context: Context,
         profile: Profile?,
-        events: List<EventStore.Ev>,
+        store: EventStore.Windowed,
         clock: EventStore.RingClock,
     ): Outcome {
         val modelPath = ModelAssets.path(context, MODEL)
             ?: return Outcome(null, "illness model file missing from the app assets")
-        if (events.isEmpty()) return Outcome(null, null)
 
         fun u(ds: Long, cu: Long) = clock.unixSeconds(ds, cu)
         val tz = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000.0
@@ -67,15 +63,16 @@ object IllnessModel {
         val sed = HashMap<Int, Double>()
         val rest = HashMap<Int, Double>()
 
+        // Streamed tag-filtered pass: constant memory regardless of history length.
+        store.stream(listOf(0x44, 0x60, 0x71, 0x5D, 0x46, 0x69, 0x75, 0x76, 0x50)) { events ->
         for (e in events) {
-            val json = e.json
             when {
                 e.tag in IBI_TAGS -> {
-                    val arr = json?.get("ibi_ms") as? JsonArray ?: continue
+                    val arr = e.doubles("ibi_ms") ?: continue
                     var acc = 0.0
                     val base = u(e.ds, e.cu)
-                    for (x in arr) {
-                        val v = x.jsonPrimitive.doubleOrNull ?: 0.0
+                    for (x0 in arr) {
+                        val v = if (x0.isNaN()) 0.0 else x0
                         if (v > 0) {
                             acc += v / 1000.0
                             ibiT.add(base + acc)
@@ -84,26 +81,26 @@ object IllnessModel {
                     }
                 }
                 e.tag == 0x5D -> { // hrv_event: 5-min avg RMSSD + HR
-                    val rm = json?.get("rmssd_ms") as? JsonArray ?: continue
-                    val hb = json["hr_bpm"] as? JsonArray
+                    val rm = e.doubles("rmssd_ms") ?: continue
+                    val hb = e.doubles("hr_bpm")
                     val step = (e.num("interval_min") ?: 5.0) * 60.0
                     val base = u(e.ds, e.cu)
-                    rm.forEachIndexed { i, x ->
-                        val r = x.jsonPrimitive.doubleOrNull ?: 0.0
+                    rm.forEachIndexed { i, r0 ->
+                        val r = if (r0.isNaN()) 0.0 else r0
                         if (r > 0) {
                             hrvT.add(base + i * step)
                             hrvR.add(r)
                             hrvH.add(
-                                hb?.getOrNull(i)?.jsonPrimitive?.doubleOrNull ?: Double.NaN
+                                hb?.getOrNull(i) ?: Double.NaN
                             )
                         }
                     }
                 }
                 e.tag in TEMP_TAGS -> {
-                    val arr = json?.get("temps_c") as? JsonArray ?: continue
+                    val arr = e.doubles("temps_c") ?: continue
                     val base = u(e.ds, e.cu)
-                    for (x in arr) {
-                        val v = x.jsonPrimitive.doubleOrNull ?: 0.0
+                    for (x0 in arr) {
+                        val v = if (x0.isNaN()) 0.0 else x0
                         if (v > 20) { tempT.add(base); tempV.add(v) }
                     }
                 }
@@ -115,16 +112,17 @@ object IllnessModel {
                     }
                 }
                 else -> {
-                    val met = json?.get("met") as? JsonArray ?: continue
+                    val met = e.doubles("met") ?: continue
                     val base = u(e.ds, e.cu)
-                    met.forEachIndexed { i, x ->
-                        val mv = x.jsonPrimitive.doubleOrNull ?: 1.0
+                    met.forEachIndexed { i, m0 ->
+                        val mv = if (m0.isNaN()) 1.0 else m0
                         val d = ((base + i * 60.0 + tz) / DAY).toInt()
                         if (mv < 1.05) rest[d] = (rest[d] ?: 0.0) + 60
                         else if (mv < 2.0) sed[d] = (sed[d] ?: 0.0) + 60
                     }
                 }
             }
+        }
         }
 
         // ── per wake-day nightly biometrics (longest sleep wins) ──────────────

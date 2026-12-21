@@ -17,8 +17,7 @@ class RingClockTest {
     private fun timeSync(ds: Long, unix: Long, cu: Long = unix) = EventStore.Ev(
         ds = ds,
         tag = 0x42,
-        json = SummaryJson.parseToJsonElement("""{"unix_time":$unix}""")
-            as kotlinx.serialization.json.JsonObject,
+        fields = mapOf("unix_time" to unix),
         cu = cu,
         body = null,
     )
@@ -49,6 +48,33 @@ class RingClockTest {
         assertEquals(bootB + 60.0, clock.unixSeconds(1_600, bootB + 60), 0.001)
         // The high ds still resolves through the first boot's anchor.
         assertEquals(bootA + 60.0, clock.unixSeconds(500_600, bootA + 60), 0.001)
+    }
+
+    @Test
+    fun `resuming from a snapshot plus later rows equals one full walk`() {
+        // The clock cache's correctness claim: the walk is a pure stream consumer, so
+        // feeding it the previous run's epochs plus only the rows after the watermark
+        // must produce state identical to a from-scratch full scan.
+        val bootA = 1_772_000_000L
+        val bootB = 1_772_600_000L
+        val first = listOf(
+            timeSync(500_000, bootA, cu = bootA),
+            event(500_600, bootA + 60),
+        )
+        val rest = listOf(
+            timeSync(1_000, bootB, cu = bootB),
+            event(1_600, bootB + 60),
+        )
+        val full = EventStore.RingClock(first + rest)
+        val part = EventStore.RingClock(first)
+        val resumed = EventStore.RingClock(
+            rest,
+            requireNotNull(EventStore.RingClock.restore(part.snapshotJson())),
+        )
+        assertEquals(full.snapshotJson(), resumed.snapshotJson())
+        // And behavior, not just state: both must resolve ds through the right boot.
+        assertEquals(bootB + 60.0, resumed.unixSeconds(1_600, bootB + 60), 0.001)
+        assertEquals(bootA + 60.0, resumed.unixSeconds(500_600, bootA + 60), 0.001)
     }
 
     @Test

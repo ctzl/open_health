@@ -1,9 +1,6 @@
 package md.thomas.openoura.models
 
 import android.content.Context
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import md.thomas.openoura.data.EventStore
 import md.thomas.openoura.data.Profile
 import md.thomas.openoura.data.WorkoutSession
@@ -71,13 +68,12 @@ object ActivityModel {
     fun run(
         context: Context,
         profile: Profile?,
-        events: List<EventStore.Ev>,
+        store: EventStore.Windowed,
         clock: EventStore.RingClock,
         progress: (String) -> Unit = {},
     ): Outcome {
         val aadPath = ModelAssets.path(context, AAD_MODEL)
             ?: return Outcome(emptyList(), "activity model file missing from the app assets")
-        if (events.isEmpty()) return Outcome(emptyList(), null)
 
         val nan = Float.NaN
         fun num(e: EventStore.Ev, key: String): Float = e.num(key)?.toFloat() ?: 0f
@@ -87,15 +83,19 @@ object ActivityModel {
         val temperature = ArrayList<TimedRow>()
         val heartRate = ArrayList<TimedRow>()
 
+        // One streamed pass over exactly the tags this model reads: constant memory
+        // regardless of history length (a full in-memory event list OOM'd the phone).
+        log("models", "activity: streaming base tags")
+        store.stream(listOf(0x50, 0x47, 0x46, 0x80)) { events ->
         for (e in events) {
             // These are minute buckets; remove the few-second epoch-anchor jitter.
             val unixMinute = (clock.unixSeconds(e.ds, e.cu) / 60).roundToLong().toDouble()
             when (e.tag) {
                 0x50 -> {
-                    val values = e.json?.get("met") as? JsonArray ?: continue
-                    values.forEachIndexed { index, v ->
-                        val f = v.jsonPrimitive.doubleOrNull?.toFloat() ?: return@forEachIndexed
-                        met.add(TimedRow(unixMinute + index, floatArrayOf(f)))
+                    val values = e.doubles("met") ?: continue
+                    values.forEachIndexed { index, v0 ->
+                        if (v0.isNaN()) return@forEachIndexed
+                        met.add(TimedRow(unixMinute + index, floatArrayOf(v0.toFloat())))
                     }
                 }
                 0x47 -> motion.add(
@@ -109,21 +109,35 @@ object ActivityModel {
                     )
                 )
                 0x46 -> {
-                    val first = (e.json?.get("temps_c") as? JsonArray)
-                        ?.firstOrNull()?.jsonPrimitive?.doubleOrNull ?: continue
+                    val first = e.doubles("temps_c")?.firstOrNull() ?: continue
+                    if (first.isNaN()) continue
                     temperature.add(TimedRow(unixMinute, floatArrayOf(first.toFloat())))
                 }
                 0x80 -> {
-                    val values = e.json?.get("hr_bpm") as? JsonArray ?: continue
+                    val values = e.doubles("hr_bpm") ?: continue
                     if (values.isEmpty()) continue
-                    val avg = values.sumOf { it.jsonPrimitive.doubleOrNull ?: 0.0 } / values.size
+                    var sum = 0.0
+                    for (v in values) sum += if (v.isNaN()) 0.0 else v
+                    val avg = sum / values.size
                     heartRate.add(TimedRow(unixMinute, floatArrayOf(avg.toFloat())))
                 }
             }
         }
+        }
+
         if (met.isEmpty()) return Outcome(emptyList(), null)
 
-        val stepPackets = collectStepPackets(events, clock)
+        log(
+            "models",
+            "activity base rows: met=${met.size} motion=${motion.size} " +
+                "temp=${temperature.size} hr=${heartRate.size}",
+        )
+        val stepPackets = collectStepPackets(
+            // Second streamed pass: step packets are body-only rows, and materializing
+            // just these stays bounded (~14B × their count).
+            store.stream(listOf(0x7E, 0x7F), withFields = false) { seq -> seq.toList() },
+            clock,
+        )
         val zone = ZoneId.systemDefault()
         // Newest first: today's card is the one the user is waiting on, and a mid-run kill
         // loses the least-relevant (oldest) days.

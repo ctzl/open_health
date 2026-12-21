@@ -50,11 +50,32 @@ object CvaModel {
         val modelPath = ModelAssets.path(context, MODEL)
             ?: return Outcome(null, "cardiovascular model file missing from the app assets")
 
-        val timestamps = ArrayList<Long>()
-        val bodies = ArrayList<ByteArray>()
+        // Segments stream into a window capped at the model's own MAX_SEGS: the raw PPG
+        // blobs and the decoded waveform are consumed run by run, never kept whole. The
+        // window keeps the LAST MAX_SEGS segments — byte-for-byte what the old
+        // read-everything-then-slice-tail produced — but memory is now one measurement
+        // run plus 24 MB, not the whole history (an all-`Float` boxed list of every
+        // segment dominated the heap on a real 73-day history).
+        val segments = ArrayDeque<FloatArray>()
+        var totalSegments = 0
+        fun keep(seg: FloatArray) {
+            segments.addLast(seg)
+            totalSegments++
+            if (segments.size > MAX_SEGS) segments.removeFirst()
+        }
+        fun decodeInto(r: List<ByteArray>) {
+            val wave = decode(r)
+            var s = 0
+            while (s + SEG_LEN <= wave.size) {
+                keep(wave.copyOfRange(s, s + SEG_LEN))
+                s += SEG_LEN
+            }
+        }
+
         try {
             // Read-only: a partial PPG read during a sync must fail loudly, never feed the
-            // model a truncated waveform.
+            // model a truncated waveform. tag=129 ordered by ring_timestamp is exactly
+            // idx_events_tag_time — index-ordered scan, no sorter.
             SQLiteDatabase.openDatabase(
                 DB.readPath(context), null, SQLiteDatabase.OPEN_READONLY
             ).use { db ->
@@ -63,52 +84,35 @@ object CvaModel {
                         "WHERE tag=129 AND body IS NOT NULL ORDER BY ring_timestamp",
                     null,
                 ).use { c ->
+                    var prevDs: Long? = null
+                    var run: ArrayList<ByteArray>? = null
                     while (c.moveToNext()) {
+                        val ds = c.getLong(0)
                         val body = c.getBlob(1) ?: continue
                         if (body.isEmpty()) continue
-                        timestamps.add(c.getLong(0))
-                        bodies.add(body)
+                        val last = prevDs
+                        if (run != null && last != null && ds - last > GAP_DS) {
+                            decodeInto(run)
+                            run = null
+                        }
+                        run = (run ?: ArrayList()).apply { add(body) }
+                        prevDs = ds
                     }
+                    run?.let { decodeInto(it) }
                 }
             }
         } catch (e: Exception) {
             return Outcome(null, "couldn't read the database for CVA: ${e.message}")
         }
 
-        if (bodies.isEmpty()) return Outcome(null, null) // no PPG captured — benign
+        if (totalSegments == 0) return Outcome(null, null) // no usable PPG — benign
 
-        // Split into contiguous measurement runs, decode and chunk into 1500-sample segments.
-        val segments = ArrayList<Float>()
-        var run = ArrayList<ByteArray>().apply { add(bodies[0]) }
-
-        fun flush(r: List<ByteArray>) {
-            val wave = decode(r)
-            var s = 0
-            while (s + SEG_LEN <= wave.size) {
-                for (i in s until s + SEG_LEN) segments.add(wave[i])
-                s += SEG_LEN
-            }
-        }
-
-        for (i in 1 until bodies.size) {
-            if (timestamps[i] - timestamps[i - 1] > GAP_DS) {
-                flush(run)
-                run = ArrayList()
-            }
-            run.add(bodies[i])
-        }
-        flush(run)
-
-        var nSegs = segments.size / SEG_LEN
-        if (nSegs == 0) return Outcome(null, null) // PPG present but no full segment — benign
-
-        var flat: FloatArray
-        if (nSegs > MAX_SEGS) {
-            val from = segments.size - MAX_SEGS * SEG_LEN
-            flat = FloatArray(MAX_SEGS * SEG_LEN) { segments[from + it] }
-            nSegs = MAX_SEGS
-        } else {
-            flat = FloatArray(nSegs * SEG_LEN) { segments[it] }
+        val nSegs = segments.size
+        val flat = FloatArray(nSegs * SEG_LEN)
+        var at = 0
+        for (seg in segments) {
+            System.arraycopy(seg, 0, flat, at * SEG_LEN, SEG_LEN)
+            at++
         }
 
         val sexVal = when (sex.uppercase()) {

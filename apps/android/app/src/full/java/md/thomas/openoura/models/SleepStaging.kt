@@ -2,9 +2,6 @@ package md.thomas.openoura.models
 
 import android.content.Context
 import kotlinx.serialization.builtins.serializer
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import md.thomas.openoura.data.EventStore
 import md.thomas.openoura.data.NightRow
 import md.thomas.openoura.diag.Diagnostics.log
@@ -20,6 +17,9 @@ import md.thomas.openoura.diag.Diagnostics.log
 object SleepStaging {
 
     private const val MODEL = "sleepnet_moonstone_1_2_0"
+
+    /** Tags a night's inputs read (beats, ACM, temperature) — the only tags a window needs. */
+    private val STAGE_TAGS = listOf(0x60, 0x80, 0x47, 0x46)
 
     /** Everything SleepNet receives for one night — also the material the cache fingerprints. */
     class NightInputs(
@@ -46,24 +46,24 @@ object SleepStaging {
     fun run(
         context: Context,
         nights: List<NightRow>,
-        events: List<EventStore.Ev>,
+        store: EventStore.Windowed,
         clock: EventStore.RingClock,
         progress: (String) -> Unit = {},
     ): Result {
         val modelPath = ModelAssets.path(context, MODEL)
             ?: return Result(emptyMap(), "sleep model file missing from the app assets")
-        if (events.isEmpty()) return Result(emptyMap(), null)
 
         // The shared Rust summary canonicalizes brief wake splits and premature bedtime
         // ends. Consume those exact windows so the model cannot reintroduce the raw ring
         // boundary the UI already corrected. `nights` arrive newest-first from the
         // summary; keep that order so the night the user is looking at stages first.
+        val bedEvents = store.window(listOf(0x76), 0, Long.MAX_VALUE)
         val beds = nights.mapNotNull { night ->
             val start = night.startDs ?: return@mapNotNull null
             val end = night.endDs ?: return@mapNotNull null
-            val captured = events.firstOrNull { e ->
+            val captured = bedEvents.firstOrNull { e ->
                 e.tag == 0x76 && e.long("bedtime_start_ds") == start
-            }?.cu ?: events.lastOrNull()?.cu ?: 0L
+            }?.cu ?: bedEvents.lastOrNull()?.cu ?: 0L
             Triple(start, end, captured)
         }
 
@@ -77,7 +77,10 @@ object SleepStaging {
         val currentKeys = HashSet<String>()
 
         for ((start, end, cu) in beds) {
-            val inputs = nightInputs(start, end, cu, events, clock) ?: continue
+            // Night-sized read: beats/ACM/temperature for this window only, served by
+            // the (tag, ring_timestamp) index — thousands of rows, not the 3M history.
+            val nightEvents = store.window(STAGE_TAGS, start - 6000, end + 6000)
+            val inputs = nightInputs(start, end, cu, nightEvents, clock) ?: continue
             // Key by the exact bedtime start_ds (matching the summary's night.start_ds)
             // so two sleeps on one calendar day stay distinct.
             val key = start.toString()
@@ -136,26 +139,25 @@ object SleepStaging {
             if (e.ds < lo || e.ds > hi) continue
             when (e.tag) {
                 0x60, 0x80 -> {
-                    val ibi = (e.json?.get("ibi_ms") as? JsonArray) ?: continue
-                    val amp = e.json["amplitude"] as? JsonArray
+                    val ibi = e.doubles("ibi_ms") ?: continue
+                    val amp = e.doubles("amplitude")
                     val t = ms(e.ds, e.cu)
                     var acc = 0L
-                    ibi.forEachIndexed { i, element ->
-                        val x = element.jsonPrimitive.doubleOrNull?.toLong() ?: 0L
+                    ibi.forEachIndexed { i, x0 ->
+                        val x = if (x0.isNaN()) 0L else x0.toLong()
                         if (x > 0) {
                             acc += x
                             val valid = if (x in 300..2000) 1f else 0f
-                            val amplitude = amp?.getOrNull(i)
-                                ?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 0f
+                            val amplitude = amp?.getOrNull(i)?.takeIf { !it.isNaN() }?.toFloat() ?: 0f
                             beats.add(Beat(t + acc, x.toFloat(), amplitude, valid))
                         }
                     }
                 }
                 0x47 -> e.num("motion_seconds")?.let { acm.add(Sample(ms(e.ds, e.cu), it.toFloat())) }
                 0x46 -> {
-                    val temps = e.json?.get("temps_c") as? JsonArray
-                    temps?.firstOrNull()?.jsonPrimitive?.doubleOrNull?.let {
-                        temp.add(Sample(ms(e.ds, e.cu), it.toFloat()))
+                    val temps = e.doubles("temps_c")
+                    temps?.firstOrNull()?.let {
+                        if (!it.isNaN()) temp.add(Sample(ms(e.ds, e.cu), it.toFloat()))
                     }
                 }
             }

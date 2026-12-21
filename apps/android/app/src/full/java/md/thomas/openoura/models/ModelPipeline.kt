@@ -8,6 +8,10 @@ import md.thomas.openoura.data.stagedSleepDebt
 import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.store.DB
 import kotlin.math.roundToLong
+import kotlin.coroutines.coroutineContext
+import kotlin.system.measureTimeMillis
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 
 /**
  * The slow part: run the on-device torch models and fold their results into the summary.
@@ -21,7 +25,7 @@ import kotlin.math.roundToLong
 object ModelPipeline {
     const val AVAILABLE = true
 
-    fun run(
+    suspend fun run(
         context: Context,
         base: Summary,
         previous: Summary?,
@@ -40,36 +44,148 @@ object ModelPipeline {
         var workouts = emptyList<md.thomas.openoura.data.WorkoutSession>()
         var illness: md.thomas.openoura.data.IllnessResult? = null
         var sleepErr: String? = null
+        var skippedAll = false
+        var stampForThisRun: String? = null
         var cvaErr: String? = null
         var actErr: String? = null
         var illErr: String? = null
 
-        // One shared read: one failure point, one lock-contention window, and the
-        // RingClock epoch recovery is paid once instead of once per model.
+        // Windowed reads, not one giant list, and INCREMENTAL state, not re-derived
+        // state. The clock walk consumes only rows captured since the last run (epoch
+        // state + watermark persist in ring-clock-cache.json — the walk is a pure
+        // stream consumer, so resuming is identical to a full scan); each model reads
+        // only its own tags via the tag indexes and its per-day cache; CVA streams PPG
+        // into a bounded segment window. This is the same strategy the official client
+        // uses — history length must not be a cost per run. The old full-union view
+        // scan + 3.4M-row materialized list is what took "forever" and OOM'd.
         progress("reading ring data…")
-        var events: List<EventStore.Ev> = emptyList()
         var readErr: String? = null
         try {
-            events = EventStore.decodedEvents(DB.readPath(context))
+            EventStore.Windowed(DB.readPath(context)).use { store ->
+                val clockCache = java.io.File(context.filesDir, "ring-clock-cache.json")
+                var resumeEpochs: List<EventStore.Epoch> = emptyList()
+                var watermark: Pair<Long, Long>? = null
+                runCatching {
+                    if (clockCache.isFile) {
+                        val text = clockCache.readText()
+                        val nl = text.indexOf('\n')
+                        val parts = if (nl > 0) text.substring(0, nl).split(",") else emptyList()
+                        if (parts.size == 2) {
+                            val wm = parts[0].toLong() to parts[1].toLong()
+                            val eps = EventStore.RingClock.restore(text.substring(nl + 1))
+                            val maxKey = store.maxRowKey()
+                            // Resume only while the store still contains everything the
+                            // cache consumed (a rolled-back/replaced DB rebuilds).
+                            if (!eps.isNullOrEmpty() && maxKey != null &&
+                                EventStore.RingClock.keyCmp(maxKey, wm) >= 0) {
+                                watermark = wm
+                                resumeEpochs = eps
+                            }
+                        }
+                    }
+                }
+                val keyed = store.clockKeyed(watermark).iterator()
+                // Whole-path skip: the clock walk is a superset of every model's input
+                // stream, so if maxRowKey still equals the stamp of the last completed
+                // pass (same event count, same model/profile key), NO model input can
+                // have changed — events are append-only. Replay the caches instead of
+                // re-validating 1.6M rows the models already fingerprinted.
+                val stampFile = java.io.File(context.filesDir, "models-stamp.json")
+                val globalKey = ModelCacheStore.globalKey(context, profile)
+                val maxKey = store.maxRowKey()
+                val stamp = maxKey?.let { "${it.first},${it.second} $globalKey" }
+                stampForThisRun = stamp
+                val fresh = stamp != null &&
+                    runCatching { stampFile.readText() == stamp }.getOrDefault(false)
+                if (fresh) {
+                    staged = ModelCacheStore.load(
+                        context, ModelCacheStore.STAGING_FILE, globalKey, StagedNightEntry.serializer()
+                    ).mapNotNull { (k, e) -> e.stages.ifEmpty { null }?.let { k to it } }.toMap()
+                    workouts = ModelCacheStore.load(
+                        context, ModelCacheStore.ACTIVITY_FILE, globalKey, ActivityDayEntry.serializer()
+                    ).values.flatMap { it.sessions }
+                    illness = previous?.illness
+                    skippedAll = true
+                    log(
+                        "models",
+                        "no new events since last completed pass (wm ${maxKey!!.first}) — replaying caches",
+                    )
+                } else if (keyed.hasNext() || resumeEpochs.isNotEmpty()) {
+                    // A newer reload cancelled this one: bail at the next phase
+                    // boundary instead of grinding out models nobody will display.
+                    coroutineContext.ensureActive()
+                    var lastKey = watermark ?: (0L to 0L)
+                    val evs = Sequence {
+                        object : Iterator<EventStore.Ev> {
+                            private var nx: EventStore.Ev? = advance()
+                            private fun advance(): EventStore.Ev? {
+                                if (!keyed.hasNext()) return null
+                                val (k, e) = keyed.next()
+                                lastKey = k
+                                return e
+                            }
+                            override fun hasNext() = nx != null
+                            override fun next(): EventStore.Ev {
+                                val e = nx ?: throw NoSuchElementException()
+                                nx = advance()
+                                return e
+                            }
+                        }
+                    }
+                    var clock: EventStore.RingClock? = null
+                    val tClock = measureTimeMillis {
+                        clock = EventStore.RingClock(evs, resumeEpochs)
+                    }
+                    log(
+                        "models",
+                        "ring clock ready in ${tClock}ms " +
+                            "(${resumeEpochs.size} epochs resumed from watermark ${watermark?.first ?: 0})",
+                    )
+                    if (lastKey.first > 0) {
+                        runCatching {
+                            clockCache.writeText("${lastKey.first},${lastKey.second}\n" + clock!!.snapshotJson())
+                        }
+                    }
+
+                    coroutineContext.ensureActive()
+                    val tSleep = measureTimeMillis {
+                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!, progress)
+                        staged = rSleep.staged
+                        sleepErr = rSleep.error
+                    }
+                    log("models", "sleep staging done in ${tSleep}ms")
+
+                    coroutineContext.ensureActive()
+                    val tAct = measureTimeMillis {
+                        val rAct = ActivityModel.run(context, profile, store, clock!!, progress)
+                        workouts = rAct.sessions
+                        actErr = rAct.error
+                    }
+                    log("models", "activity done in ${tAct}ms")
+
+                    coroutineContext.ensureActive()
+                    val tIll = measureTimeMillis {
+                        val rIll = IllnessModel.run(context, profile, store, clock!!)
+                        illness = rIll.result
+                        illErr = rIll.error
+                    }
+                    log("models", "illness done in ${tIll}ms")
+                }
+            }
+        } catch (e: CancellationException) {
+            // Superseded by a newer reload: no partial stamp, no result.
+            throw e
         } catch (e: Exception) {
             readErr = e.message ?: e.toString()
         }
-        log("models", "read ${events.size} events")
-
-        if (readErr == null && events.isNotEmpty()) {
-            val clock = EventStore.RingClock(events)
-            val rSleep = SleepStaging.run(context, base.nights, events, clock, progress)
-            staged = rSleep.staged
-            sleepErr = rSleep.error
-
-            val rAct = ActivityModel.run(context, profile, events, clock, progress)
-            workouts = rAct.sessions
-            actErr = rAct.error
-
-            val rIll = IllnessModel.run(context, profile, events, clock)
-            illness = rIll.result
-            illErr = rIll.error
-        } else if (readErr != null) {
+        // Stamp a fully completed pass: the next launch with an unchanged DB
+        // (maxRowKey equal) and unchanged model/profile key must run no model work.
+        if (readErr == null && !skippedAll) {
+            stampForThisRun?.let {
+                runCatching { java.io.File(context.filesDir, "models-stamp.json").writeText(it) }
+            }
+        }
+        if (readErr != null) {
             // The shared read failed: every event-fed model is unavailable this pass.
             // Surface one error; the publish below falls back to `previous`.
             sleepErr = readErr
@@ -77,7 +193,8 @@ object ModelPipeline {
             illErr = readErr
         }
 
-        val rCva = CvaModel.run(
+        coroutineContext.ensureActive()
+        val rCva = if (skippedAll) CvaModel.Outcome(null, null) else CvaModel.run(
             context,
             sex = profile?.sex ?: "M",
             age = profile?.age ?: 30.0,
@@ -137,6 +254,7 @@ object ModelPipeline {
                 )
             )
             cvaErr != null -> s.copy(cardio = previous?.cardio)
+            skippedAll -> s.copy(cardio = previous?.cardio ?: s.cardio)
             else -> s
         }
 

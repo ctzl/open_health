@@ -26,8 +26,194 @@
 //! plain `std::fs`. Nothing secret is ever logged.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Incremental mirror: a chunk manifest beside the shared database.
+//
+// Whenever a client replaces the share's database, it best-effort publishes
+// `<file>.sync.json`: one SHA-256 per fixed 64 KiB-aligned block, plus the
+// file fingerprint it describes. A puller that holds a valid local manifest
+// for its current copy fetches only the blocks whose hash differs (ranged
+// reads) and reuses its own unchanged blocks. Everything here is strictly an
+// optimization: any missing/stale/inconsistent manifest falls back to the
+// full copy, and the byte-level result is identical either way.
+//
+// 64 KiB blocks are page-aligned for the usual 4 KiB SQLite page size, so an
+// append-mostly workload changes only its own tail; VACUUM output of an
+// already-compact database is stable enough that a re-publish diffs clean.
+// The JSON format (field names, lowercase hex digests) is mirrored by the
+// phone's SmbDb.kt — the shared fixture test pins the two implementations.
+
+pub const SYNC_CHUNK: u64 = 65_536;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SyncManifest {
+    pub v: u32,
+    pub algo: String,
+    pub chunk: u64,
+    pub fp: String,
+    pub size: u64,
+    pub hashes: Vec<String>,
+}
+
+/// `<db>.sync.json` beside the database — used for the share copy AND the
+/// local mirror (the local one records what OUR copy is, keyed to its fp).
+pub fn sync_manifest_path(db: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sync.json", db.display()))
+}
+
+fn expected_blocks(size: u64) -> usize {
+    ((size + SYNC_CHUNK - 1) / SYNC_CHUNK) as usize
+}
+
+/// Stream the file, SHA-256 per 64 KiB-aligned block. `fp` must be the
+/// fingerprint of the SAME bytes just hashed (callers stat around the write).
+pub fn compute_manifest(path: &Path) -> Option<SyncManifest> {
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    let size = md.len();
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; SYNC_CHUNK as usize];
+    let mut hashes = Vec::with_capacity(expected_blocks(size));
+    let mut pos = 0u64;
+    while pos < size {
+        let want = std::cmp::min(SYNC_CHUNK, size - pos) as usize;
+        let mut got = 0usize;
+        while got < want {
+            match file.read(&mut buf[got..want]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => return None,
+            }
+        }
+        if got != want {
+            return None; // file shrank mid-read: treat as no manifest
+        }
+        let mut h = Sha256::new();
+        h.update(&buf[..want]);
+        hashes.push(hex(&h.finalize()));
+        pos += want as u64;
+    }
+    Some(SyncManifest {
+        v: 1,
+        algo: "sha2-256".into(),
+        chunk: SYNC_CHUNK,
+        fp: fingerprint(path)?,
+        size,
+        hashes,
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Load and validate; None on ANY inconsistency (version drift, block-count
+/// mismatch, missing file) — callers then fall back to a full copy.
+pub fn load_manifest(path: &Path) -> Option<SyncManifest> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let m: SyncManifest = serde_json::from_str(&text).ok()?;
+    if m.v != 1 || m.algo != "sha2-256" || m.chunk != SYNC_CHUNK {
+        return None;
+    }
+    if m.hashes.len() != expected_blocks(m.size) {
+        return None;
+    }
+    Some(m)
+}
+
+fn save_manifest(path: &Path, m: &SyncManifest) {
+    if let Ok(text) = serde_json::to_string(m) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Ranges (offset,len) that NEW changed against OLD — differing blocks plus
+/// any size growth, merged across adjacent blocks.
+pub fn delta_plan(old: &SyncManifest, new: &SyncManifest) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for i in 0..new.hashes.len() {
+        let changed = i >= old.hashes.len() || old.hashes[i] != new.hashes[i];
+        if !changed {
+            continue;
+        }
+        let start = (i as u64) * SYNC_CHUNK;
+        let len = std::cmp::min(SYNC_CHUNK, new.size - start);
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 == start => last.1 += len,
+            _ => out.push((start, len)),
+        }
+    }
+    out
+}
+
+/// Materialize NEW's bytes into `tmp` from the remote file (ranged reads) and
+/// the existing local copy (unchanged ranges). Returns bytes actually read
+/// over the wire from `remote`. Any error aborts; the caller retries full.
+fn apply_delta(
+    remote: &Path,
+    local: &Path,
+    tmp: &Path,
+    plan: &[(u64, u64)],
+    new_size: u64,
+) -> std::io::Result<u64> {
+    let mut rem = std::fs::File::open(remote)?;
+    let mut loc = match std::fs::File::open(local) {
+        Ok(f) => Some(f),
+        Err(_) => None, // no base to reuse: every range reads from remote
+    };
+    let mut out = std::fs::File::create(tmp)?;
+    let mut wire = 0u64;
+    let mut cursor = 0u64;
+    let copy_slice = |src: &mut std::fs::File, from: u64, len: u64, out: &mut std::fs::File| {
+        src.seek(SeekFrom::Start(from))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let want = std::cmp::min(buf.len() as u64, left) as usize;
+            let mut got = 0usize;
+            while got < want {
+                let n = src.read(&mut buf[got..want])?;
+                if n == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                got += n;
+            }
+            out.write_all(&buf[..want])?;
+            left -= want as u64;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    for &(start, len) in plan {
+        if start > cursor {
+            // unchanged stretch: reuse our own bytes, no network read
+            if let Some(loc) = loc.as_mut() {
+                copy_slice(loc, cursor, start - cursor, &mut out)?;
+            } else {
+                copy_slice(&mut rem, cursor, start - cursor, &mut out)?;
+                wire += start - cursor;
+            }
+        }
+        copy_slice(&mut rem, start, len, &mut out)?;
+        wire += len;
+        cursor = start + len;
+    }
+    if cursor < new_size {
+        if let Some(loc) = loc.as_mut() {
+            copy_slice(loc, cursor, new_size - cursor, &mut out)?;
+        } else {
+            copy_slice(&mut rem, cursor, new_size - cursor, &mut out)?;
+            wire += new_size - cursor;
+        }
+    }
+    Ok(wire)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SmbSettings {
@@ -93,7 +279,7 @@ pub fn fingerprint(path: &Path) -> Option<String> {
 
 pub enum Outcome {
     Skipped(String),
-    Pulled(u64),
+    Pulled { bytes: u64, wire: u64, delta: bool },
     Pushed(u64),
     Conflict(String),
     Failed(String),
@@ -103,7 +289,7 @@ impl Outcome {
     pub fn label(&self) -> &'static str {
         match self {
             Outcome::Skipped(_) => "skipped",
-            Outcome::Pulled(_) | Outcome::Pushed(_) => "ok",
+            Outcome::Pulled { .. } | Outcome::Pushed(_) => "ok",
             Outcome::Conflict(_) => "refused",
             Outcome::Failed(_) => "failed",
         }
@@ -111,7 +297,13 @@ impl Outcome {
     pub fn detail(&self) -> String {
         match self {
             Outcome::Skipped(w) => w.clone(),
-            Outcome::Pulled(b) => format!("pulled {} KiB", b / 1024),
+            Outcome::Pulled { bytes, wire, delta: true } => format!(
+                "pulled {} KiB ({} KiB delta, file {} KiB)",
+                wire / 1024,
+                wire / 1024,
+                bytes / 1024
+            ),
+            Outcome::Pulled { bytes, delta: false, .. } => format!("pulled {} KiB", bytes / 1024),
             Outcome::Pushed(b) => format!("pushed {} KiB", b / 1024),
             Outcome::Conflict(w) => w.clone(),
             Outcome::Failed(e) => e.clone(),
@@ -182,15 +374,43 @@ pub fn pull_file(remote: &Path, local: &Path, stored_fp: Option<&str>) -> (Outco
     if let Some(dir) = local.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let copied = match std::fs::copy(remote, &tmp) {
-        Ok(n) => n,
-        Err(e) => return (Outcome::Failed(format!("download failed: {e}")), None),
-    };
     let expected = fp.split(':').next().and_then(|n| n.parse().ok()).unwrap_or(0u64);
-    if copied != expected {
-        let _ = std::fs::remove_file(&tmp);
-        return (Outcome::Failed(format!("short read: {copied} of {expected} bytes")), None);
+
+    // --- incremental attempt: both manifests must be valid, and each must
+    // describe the CURRENT bytes of its own file. Anything off → full copy.
+    let remote_manifest = load_manifest(&sync_manifest_path(remote))
+        .filter(|rm| rm.fp == fp && rm.size == expected);
+    let mut installed_via_delta: Option<(u64, SyncManifest)> = None; // wire bytes
+    if let Some(rm) = remote_manifest.as_ref() {
+        let local_fp = fingerprint(local);
+        let base_ok = load_manifest(&sync_manifest_path(local))
+            .filter(|lm| local_fp.as_deref() == Some(lm.fp.as_str())) // describes our current copy
+            .and_then(|lm| {
+                let plan = delta_plan(&lm, rm);
+                match apply_delta(remote, local, &tmp, &plan, rm.size) {
+                    Ok(wire) if file_size(&tmp) == Some(rm.size) => Some((wire, rm.clone())),
+                    _ => {
+                        let _ = std::fs::remove_file(&tmp);
+                        None
+                    }
+                }
+            });
+        installed_via_delta = base_ok;
     }
+    let (wire, delta) = match &installed_via_delta {
+        Some((w, _)) => (*w, true),
+        None => {
+            let copied = match std::fs::copy(remote, &tmp) {
+                Ok(n) => n,
+                Err(e) => return (Outcome::Failed(format!("download failed: {e}")), None),
+            };
+            if copied != expected {
+                let _ = std::fs::remove_file(&tmp);
+                return (Outcome::Failed(format!("short read: {copied} of {expected} bytes")), None);
+            }
+            (copied, false)
+        }
+    };
     // The sidecars belong to the file being replaced, not the fresh one
     // (same rule as the phone).
     for suffix in ["-wal", "-shm"] {
@@ -201,7 +421,25 @@ pub fn pull_file(remote: &Path, local: &Path, stored_fp: Option<&str>) -> (Outco
         let _ = std::fs::remove_file(&tmp);
         return (Outcome::Failed(format!("could not install: {e}")), None);
     }
-    (Outcome::Pulled(copied), Some(fp))
+    // Remember what our local copy IS, so the next pull can diff against it.
+    // The manifest's fp field always fingerprints ITS OWN file, so re-stamp
+    // it with the local file's fp after install.
+    match installed_via_delta {
+        Some((_, mut rm)) => {
+            rm.fp = fingerprint(local).unwrap_or_default();
+            save_manifest(&sync_manifest_path(local), &rm);
+        }
+        None => {
+            if let Some(m) = compute_manifest(local) {
+                save_manifest(&sync_manifest_path(local), &m);
+            }
+        }
+    }
+    (Outcome::Pulled { bytes: expected, wire, delta }, Some(fp))
+}
+
+fn file_size(p: &Path) -> Option<u64> {
+    std::fs::metadata(p).ok().map(|m| m.len())
 }
 
 /// Same statement as the shared core's `backup_database` (oura-core), which
@@ -260,6 +498,14 @@ pub fn push_file(remote: &Path, local: &Path, stored_fp: Option<&str>) -> (Outco
         let _ = std::fs::remove_file(&snap);
         let _ = std::fs::remove_file(&upload);
         return (Outcome::Failed(format!("rename into place failed: {e}")), None);
+    }
+    // Publish the manifest of the NEW authoritative bytes best-effort: the
+    // snapshot we just renamed IS the share's content, so hash it locally
+    // and upload the small JSON; readers diff against it. Absent/late
+    // manifests only cost the next pull a full copy, never correctness.
+    if let Some(mut m) = compute_manifest(&snap) {
+        m.fp = fingerprint(remote).unwrap_or_default();
+        save_manifest(&sync_manifest_path(remote), &m);
     }
     let _ = std::fs::remove_file(&snap);
     let new_fp = fingerprint(remote);
@@ -349,7 +595,7 @@ mod tests {
         std::fs::write(format!("{}-wal", local.display()), b"junk").unwrap();
 
         let (out, fp) = pull_file(&remote, &local, None);
-        assert!(matches!(out, Outcome::Pulled(n) if n == 13), "got {}", out.detail());
+        assert!(matches!(out, Outcome::Pulled { bytes: 13, .. }), "got {}", out.detail());
         assert_eq!(std::fs::read(&local).unwrap(), b"authoritative");
         assert!(!Path::new(&format!("{}-wal", local.display())).exists());
         let fp = fp.unwrap();
@@ -388,6 +634,79 @@ mod tests {
         let conn = rusqlite::Connection::open(&remote).unwrap();
         let n: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn delta_pull_fetches_only_changed_blocks() {
+        let d = tmpdir("delta");
+        let remote = d.join("share.db");
+        let local = d.join("local.db");
+        let block = |b: u8| vec![b; SYNC_CHUNK as usize];
+        std::fs::write(&remote, [block(b'a'), block(b'b'), block(b'c')].concat()).unwrap();
+
+        // First pull: no manifests exist yet → full copy, and the local
+        // manifest + share manifest are established for the next round.
+        let (out, fp1) = pull_file(&remote, &local, None);
+        assert!(matches!(out, Outcome::Pulled { delta: false, .. }), "{}", out.detail());
+        // Simulate the writer publishing its manifest (push does this):
+        let mut m = compute_manifest(&remote).unwrap();
+        save_manifest(&sync_manifest_path(&remote), &m);
+
+        // The share gains one block and rewrites its first; publish again.
+        std::fs::write(&remote, [block(b'A'), block(b'b'), block(b'c'), block(b'd')].concat())
+            .unwrap();
+        m = compute_manifest(&remote).unwrap();
+        save_manifest(&sync_manifest_path(&remote), &m);
+
+        let (out, _fp2) = pull_file(&remote, &local, Some(fp1.as_deref().unwrap()));
+        let four = 4 * SYNC_CHUNK;
+        match out {
+            Outcome::Pulled { bytes, wire, delta: true } => {
+                assert_eq!(bytes, four);
+                // Only the rewritten first block + the appended one cross the
+                // wire; the untouched middle blocks are reused locally.
+                assert_eq!(wire, 2 * SYNC_CHUNK, "delta moved {wire} bytes");
+            }
+            other => panic!("expected a delta Pulled, got {}", other.detail()),
+        }
+        assert_eq!(std::fs::read(&remote).unwrap(), std::fs::read(&local).unwrap());
+
+        // Stale remote manifest (fp no longer matches) → full copy, same bytes.
+        std::fs::write(&remote, [block(b'z')].concat()).unwrap(); // no re-publish
+        let local_manifest = sync_manifest_path(&local);
+        let (out, _) = pull_file(&remote, &local, Some("stale".into()));
+        assert!(matches!(out, Outcome::Pulled { delta: false, .. }), "{}", out.detail());
+        assert_eq!(std::fs::read(&remote).unwrap(), std::fs::read(&local).unwrap());
+        let _ = std::fs::remove_file(&local_manifest);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn manifest_validation_refuses_inconsistent_files() {
+        let d = tmpdir("manifest");
+        let f = d.join("m.db");
+        std::fs::write(&f, vec![7u8; (SYNC_CHUNK + 5) as usize]).unwrap();
+        let m = compute_manifest(&f).unwrap();
+        assert_eq!(m.hashes.len(), 2, "partial tail block must be counted");
+        assert_eq!(m.size, SYNC_CHUNK + 5);
+        save_manifest(&sync_manifest_path(&f), &m);
+        assert_eq!(load_manifest(&sync_manifest_path(&f)).unwrap(), m);
+        // Hand-corrupted hash list → rejected.
+        let mut bad = m.clone();
+        bad.hashes.pop();
+        save_manifest(&sync_manifest_path(&f), &bad);
+        assert!(load_manifest(&sync_manifest_path(&f)).is_none());
+        // Fixture pinning the cross-language format: the SHA-256 of a 64 KiB
+        // block of zeros must equal this exact lowercase-hex string (the phone
+        // test asserts the same constant).
+        let z = d.join("z.db");
+        std::fs::write(&z, vec![0u8; SYNC_CHUNK as usize]).unwrap();
+        let zm = compute_manifest(&z).unwrap();
+        assert_eq!(
+            zm.hashes[0],
+            "de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 

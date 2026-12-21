@@ -57,7 +57,11 @@ object SmbDb {
     sealed interface Outcome {
         data object Disabled : Outcome
         data class Skipped(val why: String) : Outcome
-        data class Pulled(val bytes: Long) : Outcome
+        data class Pulled(
+            val bytes: Long,
+            val wire: Long = bytes,
+            val delta: Boolean = false,
+        ) : Outcome
         data class Pushed(val bytes: Long) : Outcome
         data class Conflict(val why: String) : Outcome
         data class Failed(val error: String) : Outcome
@@ -65,6 +69,114 @@ object SmbDb {
 
     private const val IO_TIMEOUT_S = 30L
     private const val CHUNK = 64 * 1024
+
+    // --- Incremental mirror (protocol twin of crates/oura-cli/src/db_sync.rs).
+    //
+    // A writer publishes `<file>.sync.json` beside the share's database: one
+    // SHA-256 per 64 KiB-aligned block, plus the fingerprint those bytes had
+    // when published. A puller keeps the manifest of ITS current copy next to
+    // the local db and, when the remote manifest is valid and matches the
+    // current remote fp, downloads only the blocks whose hashes differ.
+    // Missing/stale/inconsistent manifests always fall back to the full copy:
+    // this is purely a transfer optimization, never a correctness dependency.
+
+    internal class SyncManifest(val fp: String, val size: Long, val hashes: List<String>)
+
+    internal fun localManifestFile(db: File) = File(db.parentFile, db.name + ".sync.json")
+
+    /** "size:mtime_epoch_s" of a LOCAL file — same string shape as fpOf(). */
+    internal fun localFp(f: File) = "${f.length()}:${f.lastModified() / 1000}"
+
+    /** lowercase hex, explicit: format()/joinToString variants and Byte
+     *  sign-extension traps have cost enough compile rounds globally. */
+    private val HEX = "0123456789abcdef".toCharArray()
+
+    private fun hexOf(bytes: ByteArray): String {
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xff
+            sb.append(HEX[v ushr 4]).append(HEX[v and 0xf])
+        }
+        return sb.toString()
+    }
+
+    /** SHA-256, lowercase hex, per 64 KiB-aligned block (fixture-pinned in tests). */
+    internal fun blockHashes(f: File): List<String>? = try {
+        java.security.MessageDigest.getInstance("SHA-256").let { sha ->
+            f.inputStream().use { input ->
+                val out = ArrayList<String>()
+                val buf = ByteArray(CHUNK)
+                while (true) {
+                    var got = 0
+                    while (got < CHUNK) {
+                        val n = input.read(buf, got, CHUNK - got)
+                        if (n <= 0) break
+                        got += n
+                    }
+                    if (got == 0) break
+                    sha.update(buf, 0, got)
+                    out.add(hexOf(sha.digest()))
+                    sha.reset()
+                    if (got < CHUNK) break
+                }
+                out
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    internal fun computeManifest(f: File): SyncManifest? {
+        if (!f.exists()) return null
+        val hashes = blockHashes(f) ?: return null
+        return SyncManifest(localFp(f), f.length(), hashes)
+    }
+
+    /** Regex-level JSON reading so this needs no serialization dependency. */
+    internal fun parseManifest(text: String): SyncManifest? {
+        if (!Regex("\"v\"\\s*:\\s*1").containsMatchIn(text)) return null
+        if (!Regex("\"algo\"\\s*:\\s*\"sha2-256\"").containsMatchIn(text)) return null
+        if (!Regex("\"chunk\"\\s*:\\s*65536").containsMatchIn(text)) return null
+        val size = Regex("\"size\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toLongOrNull()
+            ?: return null
+        val fp = Regex("\"fp\"\\s*:\\s*\"([^\"]+)\"").find(text)?.groupValues?.get(1) ?: return null
+        val body = Regex("\"hashes\"\\s*:\\s*\\[([^\\]]*)\\]").find(text)?.groupValues?.get(1)
+            ?: return null
+        val hashes = Regex("\"([0-9a-f]{64})\"").findAll(body).map { it.groupValues[1] }.toList()
+        val blocks = ((size + CHUNK - 1) / CHUNK).toInt()
+        if (hashes.size != blocks) return null
+        return SyncManifest(fp, size, hashes)
+    }
+
+    internal fun manifestJson(m: SyncManifest): String {
+        val sb = StringBuilder("{\"v\":1,\"algo\":\"sha2-256\",\"chunk\":65536,")
+        sb.append("\"fp\":\"").append(m.fp).append("\",\"size\":").append(m.size)
+        sb.append(",\"hashes\":[")
+        sb.append(m.hashes.joinToString(",") { "\"$it\"" })
+        sb.append("]}")
+        return sb.toString()
+    }
+
+    internal fun saveLocalManifest(db: File, m: SyncManifest) = try {
+        localManifestFile(db).writeText(manifestJson(m))
+    } catch (_: Exception) {
+    }
+
+    /** (start,len) ranges of NEW bytes that differ from OLD, merged adjacently. */
+    internal fun deltaRanges(old: SyncManifest, new: SyncManifest): List<Pair<Long, Long>> {
+        val out = ArrayList<Pair<Long, Long>>()
+        for (i in new.hashes.indices) {
+            if (i < old.hashes.size && old.hashes[i] == new.hashes[i]) continue
+            val start = i.toLong() * CHUNK
+            val len = minOf(CHUNK.toLong(), new.size - start)
+            if (out.isNotEmpty() && out.last().first + out.last().second == start) {
+                out[out.size - 1] = out.last().first to out.last().second + len
+            } else {
+                out.add(start to len)
+            }
+        }
+        return out
+    }
 
     private fun newClient(): SMBClient = SMBClient(
         SmbConfig.builder()
@@ -90,6 +202,38 @@ object SmbDb {
     }
 
     private fun fpOf(info: RemoteInfo): String = "${info.size}:${info.mtimeEpochS}"
+
+    /** Whole small file (the sync manifest JSON) as text; null if absent. */
+    private fun readRemoteText(disk: DiskShare, file: String): String? = try {
+        disk.openFile(
+            file,
+            EnumSet.of(AccessMask.FILE_READ_DATA),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            null,
+        ).use { it.inputStream.readBytes().toString(Charsets.UTF_8) }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun copyRange(
+        from: java.io.RandomAccessFile,
+        offset: Long,
+        len: Long,
+        out: java.io.OutputStream,
+    ) {
+        from.seek(offset)
+        var left = len
+        val buf = ByteArray(CHUNK)
+        while (left > 0L) {
+            val want = minOf(CHUNK.toLong(), left).toInt()
+            val n = from.read(buf, 0, want)
+            if (n <= 0) throw java.io.IOException("short local read at ${from.filePointer}")
+            out.write(buf, 0, n)
+            left -= n
+        }
+    }
 
     fun enabled(context: Context): Boolean = Prefs.of(context).getBoolean(PREF_ENABLED, false)
 
@@ -154,30 +298,89 @@ object SmbDb {
                 return Outcome.Skipped("up to date")
             }
             val tmp = File(context.filesDir, DB.FILE + ".smb-tmp")
-            var downloaded = 0L
-            tmp.outputStream().use { out ->
-                disk.openFile(
-                    cfg.file,
-                    EnumSet.of(AccessMask.FILE_READ_DATA),
-                    null,
-                    SMB2ShareAccess.ALL,
-                    SMB2CreateDisposition.FILE_OPEN,
-                    null,
-                ).use { remote ->
-                    val buf = ByteArray(CHUNK)
-                    var pos = 0L
-                    while (true) {
-                        val n = remote.read(buf, pos)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        pos += n
+            var wire = 0L
+            var delta = false
+
+            // Incremental attempt: the remote manifest must describe the
+            // CURRENT remote bytes AND our local manifest must describe our
+            // CURRENT local copy. Otherwise: full download, same result.
+            val rm = readRemoteText(disk, cfg.file + ".sync.json")
+                ?.let { parseManifest(it) }
+                ?.takeIf { it.fp == fp && it.size == info.size }
+            val lm = localManifestFile(local).takeIf { it.exists() }
+                ?.let { runCatching { parseManifest(it.readText()) }.getOrNull() }
+                ?.takeIf { it.fp == localFp(local) }
+            if (rm != null && lm != null) {
+                try {
+                    val ranges = deltaRanges(lm, rm)
+                    disk.openFile(
+                        cfg.file,
+                        EnumSet.of(AccessMask.FILE_READ_DATA),
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        null,
+                    ).use { remote ->
+                        java.io.RandomAccessFile(local, "r").use { base ->
+                            tmp.outputStream().buffered().use { out ->
+                                var cursor = 0L
+                                for ((start, len) in ranges) {
+                                    if (start > cursor) {
+                                        // unchanged stretch: reuse our own bytes
+                                        copyRange(base, cursor, start - cursor, out)
+                                        cursor = start
+                                    }
+                                    var off = start
+                                    val end = start + len
+                                    val buf = ByteArray(CHUNK)
+                                    while (off < end) {
+                                        val n = remote.read(buf, off)
+                                        if (n <= 0) throw java.io.IOException("short read at $off")
+                                        out.write(buf, 0, n)
+                                        off += n
+                                        wire += n
+                                    }
+                                    cursor = end
+                                }
+                                if (cursor < rm.size) copyRange(base, cursor, rm.size - cursor, out)
+                            }
+                        }
                     }
-                    downloaded = pos
+                    if (tmp.length() == rm.size) {
+                        delta = true
+                    } else {
+                        tmp.delete()
+                    }
+                } catch (e: Exception) {
+                    log("smb", "delta attempt failed (${e.javaClass.simpleName}); full pull")
+                    tmp.delete()
                 }
             }
-            if (downloaded != info.size) {
+            if (!delta) {
+                tmp.outputStream().use { out ->
+                    disk.openFile(
+                        cfg.file,
+                        EnumSet.of(AccessMask.FILE_READ_DATA),
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        null,
+                    ).use { remote ->
+                        val buf = ByteArray(CHUNK)
+                        var pos = 0L
+                        while (true) {
+                            val n = remote.read(buf, pos)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            pos += n
+                        }
+                    }
+                }
+                wire = info.size
+            }
+            if (tmp.length() != info.size) {
                 tmp.delete()
-                return Outcome.Failed("short read: $downloaded of ${info.size} bytes")
+                return Outcome.Failed("short read: ${tmp.length()} of ${info.size} bytes")
             }
             // Install as the local database. Drop any WAL sidecars first: they
             // belong to the file being replaced, not to the freshly pulled one.
@@ -192,7 +395,7 @@ object SmbDb {
                 tmp.inputStream().use { input ->
                     local.outputStream().use { out -> input.copyTo(out) }
                 }
-                if (local.length() != downloaded) {
+                if (local.length() != info.size) {
                     local.delete()
                     return Outcome.Failed("could not install the downloaded database")
                 }
@@ -200,8 +403,17 @@ object SmbDb {
             tmp.delete()
             SummaryCache.clear(context)
             Prefs.of(context).edit().putString(PREF_SERVER_FP, fp).apply()
-            log("smb", "pull: downloaded ${downloaded / 1024} KiB (fp $fp)")
-            Outcome.Pulled(downloaded)
+            // Record what OUR copy now is, so the next pull can diff against it.
+            val own = if (delta && rm != null) {
+                SyncManifest(localFp(local), rm.size, rm.hashes)
+            } else computeManifest(local)
+            own?.let { saveLocalManifest(local, it) }
+            log(
+                "smb",
+                if (delta) "pull: delta ${wire / 1024} KiB of ${info.size / 1024} KiB file (fp $fp)"
+                else "pull: downloaded ${info.size / 1024} KiB (fp $fp)",
+            )
+            Outcome.Pulled(info.size, wire, delta)
         } catch (e: Exception) {
             log("smb", "pull failed: ${e.javaClass.simpleName}: ${e.message}")
             Outcome.Failed(e.message ?: e.javaClass.simpleName)
@@ -263,9 +475,26 @@ object SmbDb {
                     remote.rename(targetName, true)
                 }
             }
-            snap.delete()
+            // Publish the manifest for the new authoritative bytes (best-effort):
+            // the uploaded snapshot IS what the share now holds. A missing
+            // manifest only costs the next reader a full pull, never safety.
             val after = remoteInfo(disk, cfg.file)
             val newFp = fpOf(after)
+            runCatching {
+                computeManifest(snap)?.let { m ->
+                    val text = manifestJson(SyncManifest(newFp, m.size, m.hashes))
+                        .toByteArray(Charsets.UTF_8)
+                    disk.openFile(
+                        cfg.file + ".sync.json",
+                        EnumSet.of(AccessMask.GENERIC_WRITE),
+                        null,
+                        emptySet(),
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null,
+                    ).use { r -> r.write(text, 0L, 0, text.size) }
+                }
+            }
+            snap.delete()
             Prefs.of(context).edit().putString(PREF_SERVER_FP, newFp).apply()
             log("smb", "push: uploaded ${uploaded / 1024} KiB (fp $newFp)")
             Outcome.Pushed(uploaded)

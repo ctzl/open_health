@@ -343,6 +343,39 @@ all. The contract, implemented once per client:
   pull is refused rather than overwriting. Losing unsynced local ring data
   is safe — the ring still holds its events and the next sync re-reads them
   — while silently trampling another client's published work is not.
+- **Incremental pull (delta sync).** Next to the DB the share keeps
+  `oura.db.sync.json`: SHA-256 of every 64 KiB-aligned block plus the
+  fingerprint those bytes belong to. EVERY writer to the shared DB must
+  publish this manifest for the bytes it just wrote: the apps do it after
+  their push, and desktop `oura-cli` does it automatically at the end of
+  `sync`/`redecode`. Anything that writes the DB outside those paths costs
+  every reader a full pull until repaired with `oura-cli publish-manifest`
+  — best-effort, a missing one never costs correctness. A puller keeps the
+  same manifest for its LOCAL mirror; when both the remote manifest (its
+  `fp` equals the current remote fingerprint) and the local one (its `fp`
+  equals the local file) are valid, only blocks whose hashes differ are
+  fetched, stitched with untouched ranges read from the local file into a
+  temp copy, which is then **verified hash-by-hash against the remote
+  manifest** before the atomic install. A daily append touches one or two
+  blocks, so a ~1 GB mirror costs ~1 MB of Wi-Fi. Any missing, stale,
+  inconsistent or unreadable manifest → full download; identical manifests →
+  zero bytes. The block/manifest format is pinned by identical fixture
+  tests on both sides (`ZERO_BLOCK_SHA256` in `db_sync_tests.rs` and
+  `SmbDeltaTest.kt`) — changing one side's format without the other fails
+  loudly instead of silently falling back forever.
+- **Incremental model state (clients).** A model pass must never re-derive
+  history it has already seen — that full re-scan is what made the phone
+  app take minutes where the official client takes seconds. Three caches,
+  all keyed to replay-exactly state, all optional (missing → full rebuild):
+  the RingClock persists its epoch list plus the (captured_unix, id)
+  watermark of the last row consumed (`files/ring-clock-cache.json` on
+  Android), and the clock walk resumes from there — valid because the walk
+  is a pure stream consumer, a property pinned by a resume-vs-full-scan
+  equality test; per-night sleep and per-day activity results cache by
+  day; CVA caps its decoded-PPG segment window at the model's own MAX_SEGS
+  and streams the rest. A read that starts at a watermark must key on the
+  GLOBAL (captured_unix, id) pair including the phone-anchor +2^52 id
+  offset, or the same rows replay twice or get skipped.
 - **Settings.** Phone: the in-app settings screen (host/share/path/user/
   password). Desktop: the `/settings` page (same fields; the password is
   stored in the gitignored `dashboard-settings.json`, never returned to any

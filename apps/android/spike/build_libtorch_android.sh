@@ -81,8 +81,10 @@ case "$(basename "$NDK_PREBUILT")" in
         echo "==> host-matching NDK toolchain ($(basename "$NDK_PREBUILT")) — no shim needed"
         SHIM_NDK="$ANDROID_NDK_HOME"
         # Native tools (cmake, ninja from a Windows venv) cannot open /c/... paths,
-        # so everything crossing into them must be a native path.
-        winpath() { cygpath -w "$1"; }
+        # so everything crossing into them must be a native path. -m (mixed) not -w:
+        # CMake reads backslashes as escape sequences ("E:\Android" = bad escape \A),
+        # while forward-slash native paths work for every Windows tool here.
+        winpath() { cygpath -m "$1"; }
         NATIVE_PATHS=1
         ;;
     *)
