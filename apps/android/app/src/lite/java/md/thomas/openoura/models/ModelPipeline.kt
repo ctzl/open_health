@@ -11,16 +11,16 @@ import md.thomas.openoura.data.Summary
  *
  * Everything `oura-summary` computes without a model — vitals, baselines, SpO₂
  * calibration, nightly skin temperature, Schofield BMR, VO₂max, steps/distance,
- * movement profile, device health — is still fully present, because it comes from the
- * shared Rust core rather than from here.
+ * movement profile, device health — is still fully present, because it comes from
+ * the shared Rust core rather than from here.
  */
 object ModelPipeline {
     const val AVAILABLE = false
 
-    fun run(
+    suspend fun run(
         context: Context,
         base: Summary,
         previous: Summary?,
-        progress: (String) -> Unit,
+        progress: (ModelProgress) -> Unit,
     ): Summary? = null
 }

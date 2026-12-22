@@ -26,20 +26,39 @@ import kotlinx.coroutines.sync.withLock
 object ModelPipeline {
     const val AVAILABLE = true
 
+    /** Tag a progress emission with its owning model and parse any "x/y" phase
+     *  fraction the model's own progress text carries. */
+    private val FRACTION = Regex("""(\d+)\s*/\s*(\d+)""")
+    private fun emit(progress: (ModelProgress) -> Unit, model: String?, text: String) {
+        val m = FRACTION.find(text)
+        progress(ModelProgress(
+            model,
+            m?.groupValues?.get(1)?.toIntOrNull() ?: -1,
+            m?.groupValues?.get(2)?.toIntOrNull() ?: -1,
+            text,
+        ))
+    }
+
     suspend fun run(
         context: Context,
         base: Summary,
         previous: Summary?,
-        progress: (String) -> Unit,
+        progress: (ModelProgress) -> Unit,
     ): Summary? = md.thomas.openoura.DbGate.lock.withLock {
-        runLocked(context, base, previous, progress)
+        val t0 = System.currentTimeMillis()
+        val s = runLocked(context, base, previous, progress)
+        // The pass is only observable without this: models finish quietly today,
+        // and "is it done? did anything update?" is invisible from the logs too.
+        log("models", "pass complete in ${System.currentTimeMillis() - t0}ms" +
+            if (s == null) " (superseded — no result)" else "")
+        s
     }
 
     private suspend fun runLocked(
         context: Context,
         base: Summary,
         previous: Summary?,
-        progress: (String) -> Unit,
+        progress: (ModelProgress) -> Unit,
     ): Summary? {
         TorchBridge.loadError?.let {
             log("models", it)
@@ -68,7 +87,7 @@ object ModelPipeline {
         // into a bounded segment window. This is the same strategy the official client
         // uses — history length must not be a cost per run. The old full-union view
         // scan + 3.4M-row materialized list is what took "forever" and OOM'd.
-        progress("reading ring data…")
+        progress(ModelProgress(null, label = "reading ring data…"))
         var readErr: String? = null
         try {
             EventStore.Windowed(DB.readPath(context)).use { store ->
@@ -158,22 +177,25 @@ object ModelPipeline {
                     }
 
                     coroutineContext.ensureActive()
+                    emit(progress, "sleep", "sleep staging model…")
                     val tSleep = measureTimeMillis {
-                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!, progress)
+                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!) { emit(progress, "sleep", it) }
                         staged = rSleep.staged
                         sleepErr = rSleep.error
                     }
                     log("models", "sleep staging done in ${tSleep}ms")
 
                     coroutineContext.ensureActive()
+                    emit(progress, "activity", "activity model…")
                     val tAct = measureTimeMillis {
-                        val rAct = ActivityModel.run(context, profile, store, clock!!, progress)
+                        val rAct = ActivityModel.run(context, profile, store, clock!!) { emit(progress, "activity", it) }
                         workouts = rAct.sessions
                         actErr = rAct.error
                     }
                     log("models", "activity done in ${tAct}ms")
 
                     coroutineContext.ensureActive()
+                    emit(progress, "illness", "illness model (symptom radar)…")
                     val tIll = measureTimeMillis {
                         val rIll = IllnessModel.run(context, profile, store, clock!!)
                         illness = rIll.result
@@ -207,7 +229,7 @@ object ModelPipeline {
         // (This segment was the pipeline's silent gap: instrumented so the
         // slow model is a measurement, not a guess.)
         val rCva = if (skippedAll) CvaModel.Outcome(null, null) else {
-            progress("cardiovascular age model…")
+            emit(progress, "cva", "cardiovascular age model…")
             var out: CvaModel.Outcome? = null
             val tCva = measureTimeMillis {
                 out = CvaModel.run(

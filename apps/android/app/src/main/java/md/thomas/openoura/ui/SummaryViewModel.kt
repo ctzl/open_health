@@ -8,6 +8,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import md.thomas.openoura.core.Core
@@ -18,6 +20,7 @@ import md.thomas.openoura.health.HealthExport
 import md.thomas.openoura.models.ModelPipeline
 import kotlinx.coroutines.sync.withLock
 import md.thomas.openoura.store.DB
+import md.thomas.openoura.store.Prefs
 import md.thomas.openoura.store.SmbDb
 import md.thomas.openoura.store.SummaryCache
 
@@ -124,24 +127,40 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
 
                 // The slow part: the on-device torch models. Absent in the `lite`
                 // flavor, where ModelPipeline is a no-op and this returns immediately.
+                // Progress is tracked STRUCTURED (which model, how long, phase
+                // fraction) and re-rendered once a second so elapsed time ticks
+                // honestly even when a model emits nothing between its markers.
                 val previous = summary
+                passStartedAt = System.currentTimeMillis()
+                ticker?.cancel()
+                ticker = viewModelScope.launch {
+                    while (isActive) {
+                        renderModelLine()
+                        delay(1_000)
+                    }
+                }
                 val withModels = withContext(Dispatchers.Default) {
                     ModelPipeline.run(
                         context = app,
                         base = base,
                         previous = previous,
-                        progress = { step -> viewModelScope.launch { modelProgress = step } },
+                        progress = { step -> viewModelScope.launch { onModelProgress(step) } },
                     )
                 }
                 if (mine != generation) return@launch
                 if (withModels != null) {
                     summary = withModels
                     SummaryCache.save(app, withModels)
+                    log("models", "summary view refreshed with model output " +
+                        "(${(System.currentTimeMillis() - passStartedAt) / 1000}s)")
                     // Push again after the models land: the second pass is the one that
                     // carries sleep stages and detected sessions.
                     HealthExport.push(app, withModels)
                 }
             } finally {
+                ticker?.cancel()
+                ticker = null
+                act = null
                 if (mine == generation) {
                     loading = false
                     modelProgress = null
@@ -149,4 +168,54 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    // ── live model-run reporting ────────────────────────────────────────────
+    // The pipeline tags every emission with its owning model; anything with an
+    // "x/y" phase fraction gets a linear ETA, everything else falls back to the
+    // exponential moving average of that model's recent measured durations.
+    // No invented percentages: when neither is known, only elapsed time shows.
+
+    private var passStartedAt = 0L
+    private var modelStartedAt = 0L
+    private var act: md.thomas.openoura.models.ModelProgress? = null
+    private var ticker: Job? = null
+
+    private fun onModelProgress(mp: md.thomas.openoura.models.ModelProgress) {
+        val prev = act
+        if (prev?.model != null && prev.model != mp.model) {
+            recordModelDuration(prev.model, System.currentTimeMillis() - modelStartedAt)
+        }
+        if (mp.model != null && prev?.model != mp.model) modelStartedAt = System.currentTimeMillis()
+        act = mp
+        renderModelLine()
+    }
+
+    private fun recordModelDuration(name: String, ms: Long) {
+        if (ms < 200) return // stage markers, not measured work
+        val prefs = Prefs.of(getApplication<Application>())
+        val old = prefs.getLong("model-ema.$name", 0L)
+        prefs.edit().putLong("model-ema.$name", if (old == 0L) ms else (old * 3 + ms) / 4).apply()
+    }
+
+    private fun renderModelLine() {
+        val a = act ?: return
+        val now = System.currentTimeMillis()
+        val since = if (a.model != null) modelStartedAt else passStartedAt
+        val sb = StringBuilder(a.label)
+        sb.append("  ·  ${fmtDur((now - since) / 1000)} in")
+        if (a.total > 0 && a.done in 0 until a.total) {
+            val rem = (a.total - a.done).toLong() * (now - since) / a.done.coerceAtLeast(1) / 1000
+            sb.append("  ·  ~${fmtDur(rem)} left")
+        } else if (a.model != null) {
+            val ema = Prefs.of(getApplication<Application>()).getLong("model-ema.${a.model}", 0L)
+            if (ema > 0) {
+                val rem = ((ema - (now - since)) / 1000).coerceAtLeast(5)
+                sb.append("  ·  ~${fmtDur(rem)} left")
+            }
+        }
+        modelProgress = sb.toString()
+    }
+
+    private fun fmtDur(s: Long) =
+        if (s < 60) "${s}s" else "${s / 60}m${"%02d".format(s % 60)}s"
 }
