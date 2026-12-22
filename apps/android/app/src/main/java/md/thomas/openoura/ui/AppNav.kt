@@ -15,13 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.compose.runtime.DisposableEffect
 import md.thomas.openoura.ble.RingSync
-import md.thomas.openoura.ble.RingSyncWorker
-import md.thomas.openoura.ble.SyncScheduler
 import md.thomas.openoura.data.VitalKind
 import md.thomas.openoura.health.HealthExport
 import md.thomas.openoura.store.ProfileStore
@@ -52,21 +46,11 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
 
     BackHandler(enabled = route != Route.Home) { route = Route.Home }
 
-    // Opportunistic refresh on launch and when returning to the app — the same policy as
-    // iOS's scenePhase hook, now routed through the same WorkManager worker as every other
-    // sync. The worker applies the cooldown / eager-resume decision, and the KEEP policy
-    // plus the engine's process lock make it a no-op when a background sync is already
-    // running.
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_START) {
-                SyncScheduler.syncNow(context, RingSyncWorker.SOURCE_AUTOMATIC)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    // No sync on app open/foreground: checking status should not start a
+    // transfer. Syncs come from the Sync screen's explicit button and from
+    // the periodic background worker (which is also what catches up with a
+    // share that only becomes reachable later). The engine's process lock
+    // still makes overlapping attempts no-ops.
 
     // A sync that lands while a screen is open should refresh the rendered summary.
     LaunchedEffect(ring.lastSummary) {

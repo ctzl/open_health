@@ -211,6 +211,11 @@ object Prefs {
     // content of the next journal push; unset (0) means "never published" —
     // the first publish must be whole-file. See oura-core create_journal.
     const val DB_LAST_PUSH_UNIX = "db.last-push-unix"
+    // Local rows exist that no journal has published yet (a sync inserted but
+    // the share was unreachable/publish failed). A base-replacing pull would
+    // discard them — the ring buffer only covers them until it rotates — so
+    // the outbox is flushed BEFORE any pull that could replace the base.
+    const val DB_OUTBOX_DIRTY = "db.outbox-dirty"
     const val HEALTH_EXPORT_ENABLED = "health.export.enabled"
     const val HEALTH_EXPORT_FP = "health.export.fp"
 

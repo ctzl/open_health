@@ -190,6 +190,39 @@ object SmbDb {
             .authenticate(AuthenticationContext(cfg.user, cfg.password.toCharArray(), null))
             .connectShare(cfg.share) as DiskShare
 
+    /**
+     * Quick TCP probe (3 s) for the SMB port — the cheap question the sync
+     * asks before committing to an SMB conversation. Away from home an SMB
+     * connect to an absent LAN peer burns minutes in SYN retries and held a
+     * whole ring sync hostage once; a refused/unroutable connect here is
+     * immediate. False just means "publish/pull will not be attempted this
+     * round" — never an error for the ring sync itself.
+     */
+    fun reachable(context: Context): Boolean {
+        val cfg = config(context) ?: return false
+        return try {
+            java.net.Socket().use { s ->
+                s.connect(java.net.InetSocketAddress(cfg.host, 445), 3_000)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Re-hash the local block-manifest after LOCAL writes (a ring sync
+     * inserts rows the manifest never saw). Without this the next pull has
+     * no trustworthy diff baseline and silently degrades to the full
+     * multi-hundred-MB download — which is what turned one at-home catch-up
+     * into a seven-minute stall.
+     */
+    fun refreshLocalManifest(context: Context) {
+        val local = DB.file(context)
+        if (!local.exists()) return
+        computeManifest(local)?.let { saveLocalManifest(local, it) }
+    }
+
     /** (end-of-file size, last-write epoch seconds) — the share-change fingerprint. */
     private class RemoteInfo(val size: Long, val mtimeEpochS: Long)
 

@@ -219,13 +219,46 @@ class SyncEngine(private val context: Context) {
 
         // Shared-database mode: start from the authoritative server copy so a
         // desktop sync elsewhere is folded in before we add ring data to it.
+        // But the share may not be HERE — the phone is not always home — and
+        // the ring's buffer is the perishable part while the mirror is not.
+        // Probe first: if the share is unreachable, sync the ring against the
+        // local copy and skip pull/push this round entirely. Everything
+        // unpublished stays local AND in the ring's own buffer, and the
+        // journal push (which starts from the last-published marker) carries
+        // it all out when the share is reachable again.
         if (SmbDb.configured(context)) {
-            onStatus("fetching shared database…")
-            log("sync", "shared-db pull: ${withContext(Dispatchers.IO) {
-                md.thomas.openoura.DbGate.lock.withLock {
-                    SmbDb.pullIfStale(context) { msg -> onStatus(msg) }
+            if (!SmbDb.reachable(context)) {
+                log("sync", "share unreachable from here — ring-only sync; unpublished rows wait in the outbox")
+                onStatus("ring-only sync (share unreachable)")
+            } else {
+                // Outbox BEFORE any pull: a base-replacing pull discards rows
+                // that were never published. Re-draining them from the ring
+                // works only until its buffer rotates — publish first, don't
+                // gamble the gap.
+                var skipPull = false
+                if (Prefs.of(context).getBoolean(Prefs.DB_OUTBOX_DIRTY, false)) {
+                    onStatus("publishing unpublished rows…")
+                    val flushed = withContext(Dispatchers.IO) {
+                        md.thomas.openoura.DbGate.lock.withLock {
+                            SmbDb.pushAfterSync(context) { msg -> onStatus(msg) }
+                        }
+                    }
+                    if (flushed is SmbDb.Outcome.Failed) {
+                        log("sync", "outbox flush failed — keeping the local store intact, skipping the base pull this round")
+                        skipPull = true
+                    } else {
+                        Prefs.of(context).edit().remove(Prefs.DB_OUTBOX_DIRTY).apply()
+                    }
                 }
-            }}")
+                if (!skipPull) {
+                    onStatus("fetching shared database…")
+                    log("sync", "shared-db pull: ${withContext(Dispatchers.IO) {
+                        md.thomas.openoura.DbGate.lock.withLock {
+                            SmbDb.pullIfStale(context) { msg -> onStatus(msg) }
+                        }
+                    }}")
+                }
+            }
         }
 
         // A multi-hour first sync must not die because the screen locked. Unlike iOS's
@@ -301,15 +334,32 @@ class SyncEngine(private val context: Context) {
                         "OK — serial=${report.serial} inserted=${report.inserted} " +
                             "events=${report.eventsSynced} cursor=${report.nextCursor}"
                     )
+                    if (report.inserted > 0uL) {
+                        // Rows exist that no journal has published yet.
+                        Prefs.of(context).edit().putBoolean(Prefs.DB_OUTBOX_DIRTY, true).apply()
+                        // And our block-manifest must describe the NEW bytes,
+                        // or the next delta pull has no baseline and degrades
+                        // to the full download.
+                        withContext(Dispatchers.IO) { SmbDb.refreshLocalManifest(context) }
+                    }
                     if (SmbDb.configured(context)) {
                         // Publish the updated store back to the share: a consistent
                         // VACUUM INTO snapshot uploaded atomically (see SmbDb).
                         onStatus("publishing shared database…")
-                        log("sync", "shared-db push: ${withContext(Dispatchers.IO) {
+                        val published = withContext(Dispatchers.IO) {
                             md.thomas.openoura.DbGate.lock.withLock {
                                 SmbDb.pushAfterSync(context) { msg -> onStatus(msg) }
                             }
-                        }}")
+                        }
+                        log("sync", "shared-db push: $published")
+                        when (published) {
+                            // Pushed shipped everything; Skipped("nothing new")
+                            // means the store already matches the last
+                            // publish. Either way the outbox is empty.
+                            is SmbDb.Outcome.Pushed, is SmbDb.Outcome.Skipped ->
+                                Prefs.of(context).edit().remove(Prefs.DB_OUTBOX_DIRTY).apply()
+                            else -> Unit // keep the flag: unpublished rows remain
+                        }
                     }
                     onStatus("synced — ${report.inserted} new events from ${report.serial}")
                     return@coroutineScope report

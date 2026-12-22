@@ -52,7 +52,12 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
         // and the pull runs on IO — the cache-rendered UI appears meanwhile.
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                md.thomas.openoura.DbGate.lock.withLock { SmbDb.pullIfStale(app) }
+                // Away from home the share would just burn a socket timeout
+                // here; skip silently and work from the local copy. (The
+                // settings page's manual Pull still attempts regardless.)
+                if (SmbDb.reachable(app)) {
+                    md.thomas.openoura.DbGate.lock.withLock { SmbDb.pullIfStale(app) }
+                }
             }
             reload()
         }
