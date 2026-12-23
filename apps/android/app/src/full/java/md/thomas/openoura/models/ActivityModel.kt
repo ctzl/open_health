@@ -65,15 +65,46 @@ object ActivityModel {
 
     class Outcome(val sessions: List<WorkoutSession>, val error: String?)
 
+    /**
+     * Cache key: build/db identity + the AAD asset identity + the profile (which the
+     * model consumes via `user`). A profile edit or AAD upgrade therefore invalidates
+     * activity days — truthfully — while leaving sleep staging and the other caches
+     * untouched.
+     */
+    fun cacheKey(context: Context, profile: Profile?): String =
+        ModelCacheStore.modelKey(
+            context, "activity", AAD_MODEL + "|" + ModelCacheStore.profileFields(profile)
+        )
+
+    /**
+     * [horizonCu] bounds the streamed inputs to rows captured at/after that wall
+     * time (the pipeline passes ~90 days back): daily activity is append-only in
+     * practice — rows for a day are captured on that day (or a day or two later,
+     * which the horizon's day-granularity covers) — so days older than the horizon
+     * are carried straight from cache instead of re-streamed and re-fingerprinted.
+     * A base-file replacement or an empty cache falls back to the full scan.
+     */
     fun run(
         context: Context,
         profile: Profile?,
         store: EventStore.Windowed,
         clock: EventStore.RingClock,
+        horizonCu: Long? = null,
         progress: (String) -> Unit = {},
     ): Outcome {
         val aadPath = ModelAssets.path(context, AAD_MODEL)
             ?: return Outcome(emptyList(), "activity model file missing from the app assets")
+
+        val cacheKey = cacheKey(context, profile)
+        val cache = ModelCacheStore.load(
+            context, ModelCacheStore.ACTIVITY_FILE, cacheKey, ActivityDayEntry.serializer()
+        )
+        // Bounded input only makes sense with a populated cache for the older days.
+        val horizon = if (horizonCu != null && cache.isNotEmpty()) horizonCu else null
+        val sinceId = horizon?.let { store.minIdSince(it) }
+        val windowStart = horizon?.let {
+            Instant.ofEpochSecond(it).atZone(ZoneId.systemDefault()).toLocalDate()
+        }
 
         val nan = Float.NaN
         fun num(e: EventStore.Ev, key: String): Float = e.num(key)?.toFloat() ?: 0f
@@ -85,11 +116,13 @@ object ActivityModel {
 
         // One streamed pass over exactly the tags this model reads: constant memory
         // regardless of history length (a full in-memory event list OOM'd the phone).
-        // NOT floored: this model's per-day fingerprints need whole days, and a day
-        // can straddle an insertion-order cut (rows for one day are captured across
-        // days). The whole-path skip and per-day fp cache keep repeat runs cheap.
-        log("models", "activity: streaming base tags")
-        store.stream(listOf(0x50, 0x47, 0x46, 0x80)) { events ->
+        // With [horizonCu] the scan starts at the oldest row that can still change a
+        // window day (captured_unix floor via minIdSince — captured always follows the
+        // real time a row records, so every row of a window day is at/after the floor);
+        // days older than the horizon are carried from cache below, not re-streamed.
+        log("models", "activity: streaming base tags" +
+            (if (sinceId != null) " from id $sinceId (~90d window)" else ""))
+        store.stream(listOf(0x50, 0x47, 0x46, 0x80), sinceId = sinceId) { events ->
         for (e in events) {
             // These are minute buckets; remove the few-second epoch-anchor jitter.
             val unixMinute = (clock.unixSeconds(e.ds, e.cu) / 60).roundToLong().toDouble()
@@ -128,7 +161,9 @@ object ActivityModel {
         }
         }
 
-        if (met.isEmpty()) return Outcome(emptyList(), null)
+        if (met.isEmpty() && windowStart == null) return Outcome(emptyList(), null)
+        // With a horizon an empty stream just means "no recent activity": the older
+        // cached days below are still the answer.
 
         log(
             "models",
@@ -136,21 +171,34 @@ object ActivityModel {
                 "temp=${temperature.size} hr=${heartRate.size}",
         )
         val stepPackets = collectStepPackets(
-            // Second streamed pass: step packets are body-only rows, and materializing
-            // just these stays bounded (~14B × their count).
-            store.stream(listOf(0x7E, 0x7F), withFields = false) { seq -> seq.toList() },
+            // Second streamed pass: step packets are body-only rows (0x7E/0x7F), and
+            // materializing just these stays bounded (~14B × their count). Same
+            // captured_unix floor as the base pass — window days' rows all follow.
+            store.stream(listOf(0x7E, 0x7F), withFields = false, sinceId = sinceId) { seq -> seq.toList() },
             clock,
         )
         val zone = ZoneId.systemDefault()
         // Newest first: today's card is the one the user is waiting on, and a mid-run kill
         // loses the least-relevant (oldest) days.
-        val dayStarts = met
+        var dayStarts = met
             .map {
                 Instant.ofEpochSecond((it.unixMinute * 60).toLong())
                     .atZone(zone).toLocalDate()
             }
             .distinct()
             .sortedDescending()
+        if (windowStart != null) {
+            // Late-captured rows for OLD days land inside the bounded stream (captured
+            // recent, recorded long ago); recomputing such a day from partial inputs
+            // would corrupt it, so it stays as cached instead.
+            val before = dayStarts.size
+            dayStarts = dayStarts.filter { !it.isBefore(windowStart) }
+            log(
+                "models",
+                "activity: window ${dayStarts.size} days from $windowStart " +
+                "($before seen incl. late-captured)",
+            )
+        }
 
         val sex = if (profile?.sex?.uppercase() == "M") 1f else 0f
         val user = FloatArray(14) { nan }
@@ -199,13 +247,23 @@ object ActivityModel {
             )
         }
 
-        val globalKey = ModelCacheStore.globalKey(context, profile)
-        val cache = ModelCacheStore.load(
-            context, ModelCacheStore.ACTIVITY_FILE, globalKey, ActivityDayEntry.serializer()
-        )
+        val globalKey = cacheKey
         val dayKeyFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
         val sessions = ArrayList<WorkoutSession>()
+        if (windowStart != null) {
+            // Days before the window are not re-derived: their cached sessions are
+            // complete (they were computed when the day was fresh).
+            var carried = 0
+            for ((day, entry) in cache) {
+                val d = runCatching { LocalDate.parse(day) }.getOrNull() ?: continue
+                if (d.isBefore(windowStart)) {
+                    sessions.addAll(entry.sessions)
+                    carried++
+                }
+            }
+            log("models", "activity: carried $carried cached days before the window")
+        }
         val dirty = ArrayList<Triple<String, DayInputs, String>>()
         val currentKeys = HashSet<String>()
 
@@ -234,8 +292,13 @@ object ActivityModel {
         }
 
         // Drop days the current data no longer produces (e.g. re-dated by a clock
-        // re-anchor) so the file tracks the DB instead of growing stale keys.
-        val pruned = cache.filterKeys { it in currentKeys }
+        // re-anchor) so the file tracks the DB instead of growing stale keys — but
+        // keep everything before the window: it wasn't observed this run.
+        val pruned = cache.filterKeys {
+            it in currentKeys ||
+                (windowStart != null &&
+                    runCatching { LocalDate.parse(it) }.getOrNull()?.isBefore(windowStart) == true)
+        }
         if (pruned.size != cache.size) {
             ModelCacheStore.save(
                 context, ModelCacheStore.ACTIVITY_FILE, globalKey, pruned,

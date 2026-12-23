@@ -121,18 +121,35 @@ object ModelPipeline {
                 // have changed — events are append-only. Replay the caches instead of
                 // re-validating 1.6M rows the models already fingerprinted.
                 val stampFile = java.io.File(context.filesDir, "models-stamp.json")
-                val globalKey = ModelCacheStore.globalKey(context, profile)
+                // Whole-path key: build/db identity + the profile. The profile is in
+                // the PATH stamp on purpose (an edit must re-validate activity days),
+                // but per-model cache keys are scoped to what each model consumes —
+                // staging (SleepNet ignores the profile) survives profile edits.
+                val globalKey = ModelCacheStore.modelKey(
+                    context, "stamp", ModelCacheStore.profileFields(profile)
+                )
                 val maxKey = store.maxRowKey()
                 val stamp = maxKey?.let { "${it.first},${it.second} $globalKey" }
                 stampForThisRun = stamp
-                val fresh = stamp != null &&
-                    runCatching { stampFile.readText() == stamp }.getOrDefault(false)
+                val prevStamp = runCatching { stampFile.readText() }.getOrNull()
+                val fresh = stamp != null && prevStamp == stamp
+                // Bound the activity input scan only when the last completed pass ran
+                // over this same store and only appends happened since (rowids grow).
+                // A lower max rowid = a replaced base file: re-validate everything.
+                val horizonCu = runCatching {
+                    val prevRow = prevStamp?.substringBefore(' ')?.substringAfter(',')?.toLong()
+                    if (prevRow != null && maxKey != null && maxKey.second > prevRow)
+                        maxKey.first - 90L * 86400
+                    else null
+                }.getOrNull()
                 if (fresh) {
                     staged = ModelCacheStore.load(
-                        context, ModelCacheStore.STAGING_FILE, globalKey, StagedNightEntry.serializer()
+                        context, ModelCacheStore.STAGING_FILE, SleepStaging.cacheKey(context),
+                        StagedNightEntry.serializer()
                     ).mapNotNull { (k, e) -> e.stages.ifEmpty { null }?.let { k to it } }.toMap()
                     workouts = ModelCacheStore.load(
-                        context, ModelCacheStore.ACTIVITY_FILE, globalKey, ActivityDayEntry.serializer()
+                        context, ModelCacheStore.ACTIVITY_FILE, ActivityModel.cacheKey(context, profile),
+                        ActivityDayEntry.serializer()
                     ).values.flatMap { it.sessions }
                     illness = previous?.illness
                     skippedAll = true
@@ -192,7 +209,7 @@ object ModelPipeline {
                     coroutineContext.ensureActive()
                     emit(progress, "sleep", "sleep staging model…")
                     val tSleep = measureTimeMillis {
-                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!, profile) { emit(progress, "sleep", it) }
+                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!) { emit(progress, "sleep", it) }
                         staged = rSleep.staged
                         sleepErr = rSleep.error
                     }
@@ -201,7 +218,7 @@ object ModelPipeline {
                     coroutineContext.ensureActive()
                     emit(progress, "activity", "activity model…")
                     val tAct = measureTimeMillis {
-                        val rAct = ActivityModel.run(context, profile, store, clock!!) { emit(progress, "activity", it) }
+                        val rAct = ActivityModel.run(context, profile, store, clock!!, horizonCu) { emit(progress, "activity", it) }
                         workouts = rAct.sessions
                         actErr = rAct.error
                     }

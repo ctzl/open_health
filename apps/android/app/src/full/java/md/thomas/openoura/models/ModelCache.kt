@@ -68,7 +68,8 @@ object ModelCacheStore {
 
     /**
      * Entries for [name], or empty when missing / from another schema version / written
-     * under a different global key (profile, timezone, DB, app build).
+     * under a different cache key (app build, timezone, DB, model identity, and whatever
+     * extra material the model folds in — see [modelKey]).
      */
     fun <E> load(
         context: Context,
@@ -113,23 +114,37 @@ object ModelCacheStore {
     }
 
     /**
-     * Everything that invalidates every cached unit at once: model demographics, day
-     * bucketing, which DB is being read, and the app build (a shipped model or port
-     * change must not serve results from the old code).
+     * Everything that invalidates every cached unit at once: day bucketing, which DB
+     * is being read, and the app build (a shipped model or port change must not
+     * serve results from the old code). Model-specific inputs live in [modelKey].
      */
-    fun globalKey(context: Context, profile: Profile?): String {
+    fun globalKey(context: Context): String {
         val versionCode = try {
             context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
         } catch (_: Exception) {
             0L
         }
-        val material = "v$VERSION|${profile?.sex ?: ""}|${profile?.age ?: -1}" +
-            "|${profile?.heightM ?: -1}|${profile?.weightKg ?: -1}|${profile?.ringSize ?: -1}" +
-            "|${TimeZone.getDefault().id}" +
+        val material = "v$VERSION|${TimeZone.getDefault().id}" +
             "|${DB.readPath(context)}" +
             "|$versionCode"
         return MessageDigest.getInstance("SHA-256")
             .digest(material.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
     }
+
+    /**
+     * Per-model cache key: the build/db/timezone identity PLUS what genuinely changes
+     * that model's output (its asset identity, and for activity the profile the model
+     * consumes). Invalidation is per-model on purpose: a profile edit must NOT discard
+     * the sleep-staging cache (SleepNet never sees the profile) — that forced a full
+     * 150-night restage once the user set a profile on the phone (Dec 23, 2026).
+     */
+    fun modelKey(context: Context, family: String, extra: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(("${globalKey(context)}|$family|$extra").toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /** Stable serialization of the profile fields models may consume. */
+    fun profileFields(p: Profile?): String =
+        "${p?.sex ?: ""}|${p?.age ?: -1}|${p?.heightM ?: -1}|${p?.weightKg ?: -1}|${p?.ringSize ?: -1}"
 }
