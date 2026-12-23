@@ -86,3 +86,4 @@ dashboard-settings.json
 
 # notes/ is a local junction to the sibling open_oura/notes (model files, schemas).
 /notes/
+graphify-out/
