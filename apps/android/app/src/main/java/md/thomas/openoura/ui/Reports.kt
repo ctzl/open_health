@@ -15,12 +15,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,6 +35,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import md.thomas.openoura.data.NightRow
 import md.thomas.openoura.data.Sleep
 import md.thomas.openoura.data.Summary
@@ -71,7 +75,12 @@ private fun ReadoutRow(items: List<Pair<String, String>>) {
     }
 }
 
-/** Sleep ⇄ Activity, the two halves of one day. Port of `DayReportView`. */
+/**
+ * Sleep ⇄ Activity, the two halves of one day. Port of `DayReportView`.
+ * Days are browsable IN PLACE: the content is a horizontal pager across s.days
+ * (swipe left = go back in time, exactly like the official apps), and header
+ * ← / → steps animate to the adjacent page.
+ */
 @Composable
 fun DayReportScreen(
     s: Summary,
@@ -81,13 +90,20 @@ fun DayReportScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = Obs.colors
-    var sleep by remember(day) { mutableStateOf(startOnSleep) }
+    var sleep by remember { mutableStateOf(startOnSleep) }
+    // s.days is newest first — page 0 is the newest day.
+    val days = s.days
+    val pager = rememberPagerState(
+        initialPage = days.indexOf(day).coerceAtLeast(0)
+    ) { days.size }
+    val scope = rememberCoroutineScope()
+    val shown = days.getOrNull(pager.currentPage) ?: day
 
     Column(modifier.fillMaxSize().background(colors.paper)) {
         Row(
-            Modifier.fillMaxWidth().padding(20.dp),
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 "‹ back",
@@ -96,7 +112,13 @@ fun DayReportScreen(
                 fontSize = 13.sp,
                 color = colors.ink2,
             )
-            Text(day, fontFamily = Obs.mono, fontSize = 13.sp, color = colors.muted)
+            DayStep("←", pager.currentPage >= days.size - 1) {
+                scope.launch { pager.animateScrollToPage(pager.currentPage + 1) }
+            }
+            Text(shown, fontFamily = Obs.mono, fontSize = 13.sp, color = colors.muted)
+            DayStep("→", pager.currentPage <= 0) {
+                scope.launch { pager.animateScrollToPage(pager.currentPage - 1) }
+            }
             Spacer(Modifier.weight(1f))
             Segmented(
                 options = listOf("Sleep", "Activity"),
@@ -104,19 +126,22 @@ fun DayReportScreen(
                 onSelect = { sleep = it == 0 },
             )
         }
-        LazyColumn(
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            if (sleep) {
-                val night = s.nightForDay(day)
-                if (night == null) {
-                    item { EmptyNote("No sleep recorded for this morning.") }
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
+            val d = days.getOrNull(page) ?: return@HorizontalPager
+            LazyColumn(
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                if (sleep) {
+                    val night = s.nightForDay(d)
+                    if (night == null) {
+                        item { EmptyNote("No sleep recorded for this morning.") }
+                    } else {
+                        item { SleepReport(s, night) }
+                    }
                 } else {
-                    item { SleepReport(s, night) }
+                    item { ActivityReport(s, d) }
                 }
-            } else {
-                item { ActivityReport(s, day) }
             }
         }
     }

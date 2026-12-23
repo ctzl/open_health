@@ -41,6 +41,10 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
     val colors = Obs.colors
     val context = LocalContext.current
     var route by remember { mutableStateOf<Route>(Route.Home) }
+    // Which day the home hero shows (null = newest). Hoisted above the `when` so
+    // stepping to an older day, opening its report, and coming back keeps the
+    // selection — this is the "see past days" affordance.
+    var heroDay by remember { mutableStateOf<String?>(null) }
     var healthNote by remember { mutableStateOf<String?>(null) }
     var healthExportEnabled by remember { mutableStateOf(HealthExport.isEnabled(context)) }
 
@@ -82,6 +86,8 @@ fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) 
             onOpenAllDays = { route = Route.AllDays },
             onOpenSleepDebt = { route = Route.SleepDebt },
             onOpenVital = { route = Route.Vital(it) },
+            heroDay = heroDay,
+            onHeroDay = { heroDay = it },
             modifier = base,
         )
 

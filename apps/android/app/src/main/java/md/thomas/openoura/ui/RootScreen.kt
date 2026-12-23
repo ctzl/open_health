@@ -41,6 +41,8 @@ fun RootScreen(
     onOpenAllDays: () -> Unit,
     onOpenSleepDebt: () -> Unit,
     onOpenVital: (VitalKind) -> Unit,
+    heroDay: String?,
+    onHeroDay: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = Obs.colors
@@ -90,14 +92,32 @@ fun RootScreen(
             item { Text(digest, fontFamily = Obs.prose, fontSize = 16.sp, color = colors.ink) }
         }
 
+        // The hero shows one day and steps ← older / newer → through s.days
+        // (newest first). The selection lives in AppNav so it survives a trip
+        // into the day report; a day that vanishes from the data falls back
+        // to the newest.
         val days = s.days
-        days.firstOrNull()?.let { today ->
+        val sel = heroDay?.takeIf { it in days } ?: days.firstOrNull()
+        sel?.let { day ->
+            val idx = days.indexOf(day)
+            val prev = days.getOrNull(idx + 1)   // older calendar day
+            val next = days.getOrNull(idx - 1)   // newer calendar day
             item {
                 TodayCard(
                     s = s,
-                    day = today,
-                    onSleep = { onOpenDay(today, true) },
-                    onActivity = { onOpenDay(today, false) },
+                    day = day,
+                    dayTag = runCatching {
+                        val today = java.time.LocalDate.now()
+                        when (java.time.LocalDate.parse(day)) {
+                            today -> "today"
+                            today.minusDays(1) -> "yesterday"
+                            else -> ""
+                        }
+                    }.getOrDefault(""),
+                    onPrevDay = prev?.let { p -> { onHeroDay(p) } },
+                    onNextDay = next?.let { n -> { onHeroDay(n) } },
+                    onSleep = { onOpenDay(day, true) },
+                    onActivity = { onOpenDay(day, false) },
                 )
             }
         }

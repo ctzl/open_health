@@ -26,6 +26,21 @@ import kotlin.math.abs
 // The small shared pieces of Theme.swift / Components.swift: ObsTag, ObsStat, Rule,
 // VitalCell, SessionRow. Kept together so the Quiet Ink type scale lives in one place.
 
+/** A ← / → day-stepper glyph; dims to the rule color when that neighbour doesn't exist. */
+@Composable
+fun DayStep(glyph: String, disabled: Boolean, onClick: () -> Unit) {
+    val colors = Obs.colors
+    Text(
+        glyph,
+        modifier = Modifier
+            .clickable(enabled = !disabled, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        fontFamily = Obs.mono,
+        fontSize = 15.sp,
+        color = if (disabled) colors.rule else colors.ink2,
+    )
+}
+
 /** Small all-caps mono label with wide tracking. Port of `ObsTag`. */
 @Composable
 fun ObsTag(text: String, modifier: Modifier = Modifier, color: Color = Obs.colors.muted) {

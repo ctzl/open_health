@@ -33,13 +33,18 @@ import kotlin.math.roundToInt
 // `IllnessCard` and the cardio section in apps/ios/OuraApp/OuraApp.swift + Reports.swift.
 
 /**
- * One card = last night's sleep + that day's activity, each half tappable. The day unit
+ * One card = one day's sleep + that day's activity, each half tappable. The day unit
  * is defined by wake date — see "The day is one unit" in docs/clients.md.
+ * [onPrevDay]/[onNextDay] step the whole card through the available days (the
+ * newest only ever has a previous; the oldest only a next).
  */
 @Composable
 fun TodayCard(
     s: Summary,
     day: String,
+    dayTag: String,
+    onPrevDay: (() -> Unit)?,
+    onNextDay: (() -> Unit)?,
     onSleep: () -> Unit,
     onActivity: () -> Unit,
     modifier: Modifier = Modifier,
@@ -51,9 +56,15 @@ fun TodayCard(
     val sessions = s.workoutsOn(day)
 
     Column(modifier.fillMaxWidth().obsCard(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            ObsTag("today")
-            Text(day, fontFamily = Obs.mono, fontSize = 11.sp, color = colors.muted)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (dayTag.isNotEmpty()) ObsTag(dayTag)
+            Spacer(Modifier.weight(1f))
+            DayStep("←", onPrevDay == null) { onPrevDay?.invoke() }
+            Text(day, fontFamily = Obs.mono, fontSize = 13.sp, color = colors.ink)
+            DayStep("→", onNextDay == null) { onNextDay?.invoke() }
         }
 
         // ── night half ──
