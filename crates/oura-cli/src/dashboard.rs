@@ -3246,6 +3246,15 @@ fn db_pull_now(db: &Path) -> (String, String) {
         // pruned from the share.
         applied_journals().lock().unwrap_or_else(|e| e.into_inner()).extend(jr.applied);
     }
+    // The pull changed what the dashboard should show — either the whole base
+    // was replaced or journals folded rows in. Kick the same post-sync model
+    // warm-up: without it the recompute waits for someone to open a page, and
+    // a settings-pull sits on stale summaries for minutes (the sync path long
+    // ago learned this; db pulls had never been wired in). "up to date" with
+    // no new rows deliberately kicks nothing.
+    if matches!(outcome.label(), "ok") || jr.rows > 0 {
+        warm_summaries(db);
+    }
     (outcome.label().to_string(), outcome.detail())
 }
 
