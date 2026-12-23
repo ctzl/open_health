@@ -196,6 +196,10 @@ int oura_nssa(const char *model_path,
     }
 }
 
+// Raw-PPG v1 (cva_1_*): forward(ppg[n,1500], sampling_rates[n,1]=50,
+// timestamps[n,1], demographics[1,4]) -> (daily_cva, quality, variance,
+// daily_pwv, segment_metrics[n,11]). cva_2_* is the embeddings variant and
+// does NOT accept raw PPG (docs/cva-cardiovascular-age.md).
 int oura_cva(const char *model_path, const float *ppg, int n_segs, const float *demo,
              double *out_vascular_age, double *out_pwv) {
     if (!model_path || !ppg || !demo || !out_vascular_age || !out_pwv || n_segs <= 0) return -1;
@@ -203,9 +207,13 @@ int oura_cva(const char *model_path, const float *ppg, int n_segs, const float *
     try {
         auto &m = cachedModule(model_path, g_cva.module, g_cva.path);
         auto ppg_t = blobFloat2d(ppg, n_segs, 1500);
-        auto demo_t = blobFloat2d(demo, 1, 5);
-        auto out = m.forward({ppg_t, demo_t}).toTuple();
-        // (daily_cva, quality, raw_quality, daily_pwv, ppg_segment_metrics)
+        std::vector<float> sr(n_segs, 50.f), ts(n_segs, 0.f);
+        for (int i = 0; i < n_segs; i++) ts[i] = static_cast<float>(i * 1500);
+        auto sr_t = at::from_blob(sr.data(), {n_segs, 1}, at::kFloat).clone();
+        auto ts_t = at::from_blob(ts.data(), {n_segs, 1}, at::kFloat).clone();
+        auto demo_t = blobFloat2d(demo, 1, 4);
+        auto out = m.forward({ppg_t, sr_t, ts_t, demo_t}).toTuple();
+        // (daily_cva, quality, variance, daily_pwv, ppg_segment_metrics)
         *out_vascular_age = out->elements()[0].toTensor().item<double>();
         *out_pwv = out->elements()[3].toTensor().item<double>();
         return 0;

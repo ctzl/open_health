@@ -16,11 +16,11 @@ enum CvaModel {
     // `error` only for genuine failures (model missing / inference failed despite data).
     static func run(sex: String, age: Double, heightM: Double, weightKg: Double, ringSize: Double) -> (result: Result?, error: String?) {
         let dbPath = DB.readPath()
-        guard let modelPath = Bundle.main.path(forResource: "cva_2_1_0", ofType: "ptl")
+        guard let modelPath = Bundle.main.path(forResource: "cva_1_3_0", ofType: "ptl")
         else { return (nil, "cardiovascular model file missing from the app bundle") }
 
         let sexVal: Float = sex.uppercased() == "F" ? -1 : (sex.uppercased() == "O" ? 0 : 1)
-        var demo: [Float] = [sexVal, Float(heightM), Float(age), Float(ringSize), Float(weightKg)]
+        var demo: [Float] = [sexVal, Float(heightM), Float(age), Float(ringSize)]  // v1: no weight
 
         // Vascular age moves on a scale of months; one inference per local day is
         // plenty, and every sync adds PPG segments that would otherwise trigger a

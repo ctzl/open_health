@@ -18,11 +18,13 @@ object CvaModel {
 
     private const val SEG_LEN = 1500
     private const val GAP_DS = 20L    // >2 s splits two PPG measurements
-    // The iOS app references cva_2_1_0, but the Oura Android app now ships cva_2_1_5 — a
-    // pure version bump: identical forward(x, demographics) -> 5-tuple signature, so it is
-    // a drop-in. We read tuple elements [0] (vascular age) and [3] (PWV) as before. If a
-    // future model changes that shape, this is where it surfaces. See docs/clients.md.
-    private const val MODEL = "cva_2_1_5"
+    // Raw-PPG v1 pipeline — the same model family the desktop/Python runners use.
+    // cva_2_* is "cva-from-emb": it takes 128-dim embeddings, not raw waveforms,
+    // and the upstream embedding model is not in the asset set — feeding it raw
+    // PPG makes its own validator reject the batch (torch code 112). Exported to
+    // .ptl with tools/export_mobile.py cva_1_3_0 (asset is gitignored like the
+    // other .ptl files). Bridge signature: docs/cva-cardiovascular-age.md.
+    private const val MODEL = "cva_1_3_0"
 
     /**
      * A long PPG archive can be tens of thousands of 1500-sample windows. Keep the most
@@ -31,7 +33,13 @@ object CvaModel {
      */
     private const val MAX_SEGS = 4000
 
-    class Result(val vascularAge: Double, val pwv: Double, val segments: Int)
+    class Result(
+        val vascularAge: Double,
+        val pwv: Double,
+        val segments: Int,
+        val quality: Double = 0.0,
+        val variance: Double = 0.0,
+    )
 
     class Outcome(val result: Result?, val error: String?)
 
@@ -129,7 +137,9 @@ object CvaModel {
             else -> 1f
         }
         val demo = floatArrayOf(
-            sexVal, heightM.toFloat(), age.toFloat(), ringSize.toFloat(), weightKg.toFloat()
+            // v1 demographics: [sex, height_m, age_years, ring_size] — no weight
+            // (the model never consumes it; keep this in sync with the bridge).
+            sexVal, heightM.toFloat(), age.toFloat(), ringSize.toFloat()
         )
 
         val out = TorchBridge.cva(modelPath, flat, nSegs, demo)
@@ -151,6 +161,8 @@ object CvaModel {
                 vascularAge = (out[0] * 10).roundToLong() / 10.0,
                 pwv = (out[1] * 100).roundToLong() / 100.0,
                 segments = nSegs,
+                quality = (out[2] * 100).roundToLong() / 100.0,
+                variance = (out[3] * 100).roundToLong() / 100.0,
             ),
             null,
         )

@@ -138,16 +138,23 @@ Java_md_thomas_openoura_models_TorchBridge_sleepnet(
 }
 
 /**
- * Cardiovascular age (cva_2_1_0): forward(ppg [n_segs×1500] f32, demo [1×5] f32) →
- * (daily_cva, quality, raw_quality, daily_pwv, ppg_segment_metrics).
- * Returns {vascular_age, pwv}, or null on failure.
+ * Cardiovascular age, raw-PPG v1 (cva_1_*):
+ * forward(ppg [n×1500] f32, sampling_rates [n×1] f32 = 50, timestamps [n×1] f32,
+ *         demographics [1×4] f32 = [sex(-1/0/+1), height_m, age_years, ring_size])
+ *   -> (daily_cva, quality, variance, daily_pwv, ppg_segment_metrics[n×11]).
+ * The ring streams this PPG at 50 Hz and the model hard-requires 50; timestamps
+ * are shape-validated only and do not affect the output, so the bridge supplies
+ * them (segment starts). Returns {vascular_age, pwv, quality, variance}, or null
+ * when the model's validator rejects the batch (its code lands in logcat).
+ * (The older cva_2_* asset takes 128-dim embeddings, not raw PPG — see
+ * docs/cva-cardiovascular-age.md; do not feed this function that model.)
  */
 JNIEXPORT jdoubleArray JNICALL
 Java_md_thomas_openoura_models_TorchBridge_cva(
         JNIEnv *env, jobject, jstring model_path, jfloatArray ppg, jint n_segs, jfloatArray demo) {
     Utf8 path(env, model_path);
     FloatArr ppgA(env, ppg); FloatArr demoA(env, demo);
-    if (!path.p || !ppgA.p || !demoA.p || n_segs <= 0) return nullptr;
+    if (!path.p || !ppgA.p || !demoA.p || n_segs <= 0 || demoA.n < 4) return nullptr;
 
     std::lock_guard<std::mutex> lock(g_torch);
     try {
@@ -155,15 +162,21 @@ Java_md_thomas_openoura_models_TorchBridge_cva(
         static std::string cachedPath;
         auto &m = cachedModule(path.str(), cached, cachedPath);
         auto ppg_t = blobFloat2d(ppgA.p, n_segs, 1500);
-        auto demo_t = blobFloat2d(demoA.p, 1, 5);
-        auto out = m.forward({ppg_t, demo_t}).toTuple();
-        double values[2] = {
+        std::vector<float> sr(n_segs, 50.f), ts(n_segs, 0.f);
+        for (int i = 0; i < n_segs; i++) ts[i] = static_cast<float>(i * 1500);
+        auto sr_t = at::from_blob(sr.data(), {n_segs, 1}, at::kFloat).clone();
+        auto ts_t = at::from_blob(ts.data(), {n_segs, 1}, at::kFloat).clone();
+        auto demo_t = at::from_blob(demoA.p, {1, 4}, at::kFloat).clone();
+        auto out = m.forward({ppg_t, sr_t, ts_t, demo_t}).toTuple();
+        double values[4] = {
             out->elements()[0].toTensor().item<double>(),
             out->elements()[3].toTensor().item<double>(),
+            out->elements()[1].toTensor().item<double>(),
+            out->elements()[2].toTensor().item<double>(),
         };
-        jdoubleArray result = env->NewDoubleArray(2);
+        jdoubleArray result = env->NewDoubleArray(4);
         if (!result) return nullptr;
-        env->SetDoubleArrayRegion(result, 0, 2, values);
+        env->SetDoubleArrayRegion(result, 0, 4, values);
         return result;
     } catch (const std::exception &e) {
         LOGE("cva: %s", e.what());
