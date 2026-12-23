@@ -21,7 +21,11 @@ param(
     [switch]$Lan,
     [int]$Port = 8090,
     [string]$BloodDir = (Join-Path $HOME 'Documents\official\health'),
-    [string]$Db = ''   # override the database location for this run
+    [string]$Db = '',  # override the database location for this run
+    # Cargo features for -Build. Default torch = in-process Rust models; a
+    # feature-less build silently degrades the dashboard to the Python tools.
+    # Pass -Features @() for a deliberately light build.
+    [string[]]$Features = @('torch')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,15 +63,18 @@ if ($Build) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $env:PATH = "$HOME\.cargo\bin;$env:PATH"   # rustup default install location
     }
-    $feat = if ($features) { ' + torch models' } else { '' }
+    $feat = if ($Features) { ' + ' + ($Features -join ',') } else { '' }
     Write-Host "building oura-cli (release)$feat..."
     Push-Location $repo
-    try { cargo build --release -p oura-cli @features; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
-    finally { Pop-Location }
+    try {
+        $featArgs = if ($Features) { @('--features', ($Features -join ',')) } else { @() }
+        cargo build --release -p oura-cli @featArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally { Pop-Location }
 }
 
 if (-not (Test-Path $exe)) {
-    Write-Error "oura.exe not built yet. Run: .\un-dashboard.ps1 -Build"
+    Write-Error "oura.exe not built yet. Run: .\run-dashboard.ps1 -Build"
     exit 1
 }
 
