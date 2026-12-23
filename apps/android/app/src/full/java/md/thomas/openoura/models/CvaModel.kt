@@ -46,6 +46,7 @@ object CvaModel {
         heightM: Double,
         weightKg: Double,
         ringSize: Double,
+        serial: String? = null,
     ): Outcome {
         val modelPath = ModelAssets.path(context, MODEL)
             ?: return Outcome(null, "cardiovascular model file missing from the app assets")
@@ -79,10 +80,17 @@ object CvaModel {
             SQLiteDatabase.openDatabase(
                 DB.readPath(context), null, SQLiteDatabase.OPEN_READONLY
             ).use { db ->
+                // Filter to the ring the summary is about, like the desktop's
+                // RustRunner (cva.rs build_segments takes serial): the shared DB
+                // also carries another ring's PPG, and a batch of two people's
+                // waveforms fails the model's own quality gate (torch code 112)
+                // — "rejected the PPG" — while each subject alone passes it.
                 db.rawQuery(
                     "SELECT ring_timestamp, body FROM events " +
-                        "WHERE tag=129 AND body IS NOT NULL ORDER BY ring_timestamp",
-                    null,
+                        "WHERE tag=129 AND body IS NOT NULL" +
+                        (if (serial != null) " AND serial = ?" else "") +
+                        " ORDER BY ring_timestamp",
+                    if (serial != null) arrayOf(serial) else null,
                 ).use { c ->
                     var prevDs: Long? = null
                     var run: ArrayList<ByteArray>? = null

@@ -7,6 +7,7 @@ import md.thomas.openoura.data.Summary
 import md.thomas.openoura.data.stagedSleepDebt
 import md.thomas.openoura.diag.Diagnostics.log
 import md.thomas.openoura.store.DB
+import md.thomas.openoura.store.Prefs
 import kotlin.math.roundToLong
 import kotlin.coroutines.coroutineContext
 import kotlin.system.measureTimeMillis
@@ -251,6 +252,7 @@ object ModelPipeline {
                     heightM = profile?.heightM ?: 1.78,
                     weightKg = profile?.weightKg ?: 75.0,
                     ringSize = profile?.ringSize ?: 10.0,
+                    serial = Prefs.of(context).getString(Prefs.RING_SERIAL, null),
                 )
             }
             log("models", "cva done in ${tCva}ms")
