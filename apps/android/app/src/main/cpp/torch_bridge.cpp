@@ -174,7 +174,7 @@ Java_md_thomas_openoura_models_TorchBridge_cva(
 /**
  * Automatic activity detection. Mirrors run_activity_model.py's
  * forward(context[4], user[14], met[n×2], step[n×12], motion[n×9], temp[n×2], hr[n×2],
- *         None, None, threshold, min_duration, 0.0).
+ *         None, None, global_settings[1×72]).
  * Returns workouts row-major, 9 floats per row:
  * [start_min, end_min, is_workout, id1, p1, id2, p2, id3, p3].
  */
@@ -206,11 +206,21 @@ Java_md_thomas_openoura_models_TorchBridge_activity(
         auto temp_t = mat(tempA.p, n_temp, 2);
         auto hr_t = mat(hrA.p, n_hr, 2);
 
-        auto thr = at::full({}, threshold, at::kFloat);   // 0-dim scalars
-        auto mind = at::full({}, min_duration, at::kFloat);
-        auto zero = at::full({}, 0.f, at::kFloat);
+        // AAD >= 3.1.13 (the shipped asset is 3.1.15) takes ONE trailing
+        // `global_settings`: a [1×72] row whose first 7 values must be NaN (or
+        // valid), read by column: 3=allow_non_wear, 12=is_workout_proba_threshold,
+        // 26=min_workout_duration_minutes. NaN keeps the model's baked default.
+        // The legacy positional tail (threshold, min_duration, 0.0) is only right
+        // for <= 3.1.12; against 3.1.15 the script rejected every day with
+        // "Invalid global_settings" and activity silently produced nothing.
+        float gsVals[72];
+        std::fill(std::begin(gsVals), std::end(gsVals), std::numeric_limits<float>::quiet_NaN());
+        gsVals[3] = 0.0f;                // allow_non_wear=0: filter non-wear, as before
+        gsVals[12] = threshold;
+        gsVals[26] = min_duration;
+        auto gs = at::from_blob(gsVals, {1, 72}, at::kFloat).clone();
         std::vector<c10::IValue> inputs{context_t, user_t, met_t, step_t, motion_t, temp_t, hr_t,
-                                        c10::IValue(), c10::IValue(), thr, mind, zero};
+                                        c10::IValue(), c10::IValue(), gs};
         auto out = m.forward(inputs).toTuple();
         auto workouts = out->elements()[0].toTensor().to(at::kFloat).contiguous();
         if (!workouts.defined() || workouts.numel() == 0) return env->NewFloatArray(0);

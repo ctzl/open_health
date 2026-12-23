@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.serialization.builtins.serializer
 import md.thomas.openoura.data.EventStore
 import md.thomas.openoura.data.NightRow
+import md.thomas.openoura.data.Profile
 import md.thomas.openoura.diag.Diagnostics.log
 
 /**
@@ -48,6 +49,7 @@ object SleepStaging {
         nights: List<NightRow>,
         store: EventStore.Windowed,
         clock: EventStore.RingClock,
+        profile: Profile?,
         progress: (String) -> Unit = {},
     ): Result {
         val modelPath = ModelAssets.path(context, MODEL)
@@ -67,7 +69,11 @@ object SleepStaging {
             Triple(start, end, captured)
         }
 
-        val globalKey = ModelCacheStore.globalKey(context, null)
+        // The SAME profile-bearing global key the pipeline and ActivityModel use —
+        // it used to be keyed on a null profile here, which made every cached
+        // hypnogram invisible to the pipeline's cache-replay branch (the replay
+        // then "refreshed" the summary with model-free output).
+        val globalKey = ModelCacheStore.globalKey(context, profile)
         val cache = ModelCacheStore.load(
             context, ModelCacheStore.STAGING_FILE, globalKey, StagedNightEntry.serializer()
         )

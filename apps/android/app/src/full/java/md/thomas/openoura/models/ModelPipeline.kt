@@ -139,6 +139,18 @@ object ModelPipeline {
                         "models",
                         "no new events since last completed pass (wm ${maxKey!!.first}) — replaying caches",
                     )
+                    // The stamp+globalKey are unified now, so a fresh stamp means
+                    // these caches came from the same key the last FULL pass
+                    // completed with. This guard is the belt-and-braces against a
+                    // deleted or truncated cache file: if coverage is clearly off
+                    // (under half the nights, or everything empty), run real
+                    // models instead of silently showing a hollow summary.
+                    val wanted = base.nights.count { it.startDs != null }
+                    if (staged.size * 2 < wanted ||
+                        (staged.isEmpty() && workouts.isEmpty() && illness == null)) {
+                        skippedAll = false
+                        log("models", "replay covers ${staged.size}/$wanted staged nights — running models instead")
+                    }
                 } else if (keyed.hasNext() || resumeEpochs.isNotEmpty()) {
                     // A newer reload cancelled this one: bail at the next phase
                     // boundary instead of grinding out models nobody will display.
@@ -179,7 +191,7 @@ object ModelPipeline {
                     coroutineContext.ensureActive()
                     emit(progress, "sleep", "sleep staging model…")
                     val tSleep = measureTimeMillis {
-                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!) { emit(progress, "sleep", it) }
+                        val rSleep = SleepStaging.run(context, base.nights, store, clock!!, profile) { emit(progress, "sleep", it) }
                         staged = rSleep.staged
                         sleepErr = rSleep.error
                     }
@@ -309,6 +321,12 @@ object ModelPipeline {
             // Deduplicated: a failed shared read sets the same message on three models.
             modelErrors = listOfNotNull(sleepErr, cvaErr, actErr, illErr).distinct(),
         )
+        // Silent emptiness is what stranded the phone with no model output once:
+        // if every model came up empty while claiming no error, say so loudly.
+        if (s.modelErrors.isEmpty() && !skippedAll &&
+            staged.isEmpty() && workouts.isEmpty() && illness == null && cva == null) {
+            log("models", "WARNING: every model produced no output and none reported an error")
+        }
         return s
     }
 }

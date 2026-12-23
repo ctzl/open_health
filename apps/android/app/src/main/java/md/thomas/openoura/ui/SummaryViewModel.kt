@@ -104,6 +104,16 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
         job?.cancel()
         job = viewModelScope.launch {
             loading = true
+            // What the phone already shows (memory, else the on-disk cache): if it
+            // carries model output, the base step below must not overwrite that
+            // cache, and a cancellation must requeue rather than strand it.
+            val hadModelsAtStart = (summary ?: SummaryCache.load(app)).hasModelOutput()
+            var publishedModels = false
+            // Snapshot BEFORE the base step overwrites `summary`: the pipeline's
+            // fallbacks (and the cache-replay branch, which carries illness
+            // forward from `previous`) must see the last MODEL-BEARING summary,
+            // not the model-free base computed moments ago in this same pass.
+            val previous = summary
             try {
                 val base = withContext(Dispatchers.IO) {
                     // DbGate: Core.base reads the db through the native connection,
@@ -121,7 +131,14 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
                     if (summary == null) summary = base
                 } else {
                     summary = base
-                    SummaryCache.save(app, base)
+                    // Never clobber a model-bearing cache with the model-free base:
+                    // a pass superseded before its models land would otherwise
+                    // strand the phone (and the next launch) showing NO model
+                    // output — exactly the state a rapid run of syncs caused on
+                    // Dec 22 (18:46 base-only save, models pass superseded, and
+                    // nothing re-triggered). The models pass replaces the cache
+                    // with the full result shortly after.
+                    if (!hadModelsAtStart) SummaryCache.save(app, base)
                     HealthExport.push(app, base)
                 }
 
@@ -130,7 +147,8 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
                 // Progress is tracked STRUCTURED (which model, how long, phase
                 // fraction) and re-rendered once a second so elapsed time ticks
                 // honestly even when a model emits nothing between its markers.
-                val previous = summary
+                // `previous` was snapshotted before the base step — it must carry
+                // the last model-bearing summary, not the base just assigned above.
                 passStartedAt = System.currentTimeMillis()
                 ticker?.cancel()
                 ticker = viewModelScope.launch {
@@ -151,12 +169,27 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
                 if (withModels != null) {
                     summary = withModels
                     SummaryCache.save(app, withModels)
+                    publishedModels = true
                     log("models", "summary view refreshed with model output " +
                         "(${(System.currentTimeMillis() - passStartedAt) / 1000}s)")
                     // Push again after the models land: the second pass is the one that
                     // carries sleep stages and detected sessions.
                     HealthExport.push(app, withModels)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // A pass superseded WITHOUT any replacement that publishes would
+                // strand the summary model-free forever (nothing else re-triggers
+                // while the user just sits on the screen). Requeue exactly once;
+                // a legitimate supersession has already bumped the generation and
+                // is not retried here.
+                if (!publishedModels && mine == generation && ModelPipeline.AVAILABLE) {
+                    log("models", "pass cancelled before publishing — requeueing once")
+                    viewModelScope.launch {
+                        delay(2_000)
+                        if (mine == generation) reload()
+                    }
+                }
+                throw e
             } finally {
                 ticker?.cancel()
                 ticker = null
@@ -219,3 +252,10 @@ class SummaryViewModel(app: Application) : AndroidViewModel(app) {
     private fun fmtDur(s: Long) =
         if (s < 60) "${s}s" else "${s / 60}m${"%02d".format(s % 60)}s"
 }
+
+/** Does this summary carry model output (hypnograms, sessions, CVA, illness)?
+ *  Used to protect the model-bearing cache from a model-free overwrite. */
+private fun Summary?.hasModelOutput(): Boolean = this != null && (
+    illness != null || cardio != null || workouts.isNotEmpty() ||
+        nights.any { it.hasHypnogram }
+)

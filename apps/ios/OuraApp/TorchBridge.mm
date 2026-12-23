@@ -251,11 +251,20 @@ int oura_activity(const char *model_path, const float *context, const float *use
 
         auto step_t = mat(step, n_step, 12);
 
-        auto thr = at::full({}, threshold, at::kFloat);   // 0-dim scalars
-        auto mind = at::full({}, min_duration, at::kFloat);
-        auto zero = at::full({}, 0.f, at::kFloat);
+        // AAD >= 3.1.13 (the shipped asset is 3.1.15) takes ONE trailing
+        // `global_settings`: a [1×72] row, first 7 values NaN (or valid), read by
+        // column: 3=allow_non_wear, 12=is_workout_proba_threshold,
+        // 26=min_workout_duration_minutes. The legacy positional tail was only
+        // right for <= 3.1.12 (Android hit "Invalid global_settings" on every
+        // day against 3.1.15 — activity produced nothing, silently).
+        float gsVals[72];
+        for (int i = 0; i < 72; i++) gsVals[i] = NAN;
+        gsVals[3] = 0.0f;                // allow_non_wear=0: filter non-wear, as before
+        gsVals[12] = threshold;
+        gsVals[26] = min_duration;
+        auto gs = at::from_blob(gsVals, {1, 72}, at::kFloat).clone();
         std::vector<c10::IValue> inputs{context_t, user_t, met_t, step_t, motion_t, temp_t, hr_t,
-                                        c10::IValue(), c10::IValue(), thr, mind, zero};
+                                        c10::IValue(), c10::IValue(), gs};
         auto out = m.forward(inputs).toTuple();
         auto workouts = out->elements()[0].toTensor().to(at::kFloat).contiguous();
         if (!workouts.defined() || workouts.numel() == 0) return 0;
