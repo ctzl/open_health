@@ -10,6 +10,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import kotlinx.coroutines.flow.Flow
+import md.thomas.openoura.store.Prefs
 import java.util.concurrent.TimeUnit
 
 /**
@@ -26,17 +27,51 @@ object SyncScheduler {
     private const val ONESHOT_NAME = "ring-sync-now"
     private const val TAG = "ring-sync"
 
-    private const val PERIOD_HOURS = 6L
+    const val DEFAULT_INTERVAL_HOURS = 6L
+    val INTERVAL_CHOICES_HOURS = listOf(1L, 6L, 12L, 24L)
 
-    /** Register the recurring 6-hour background sync. Idempotent — safe to call every launch. */
+    fun autoSyncEnabled(context: Context): Boolean =
+        Prefs.of(context).getBoolean(Prefs.AUTO_SYNC_ENABLED, true)
+
+    fun autoSyncIntervalHours(context: Context): Long =
+        Prefs.of(context).getLong(Prefs.AUTO_SYNC_INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS)
+
+    /**
+     * Register the recurring background sync at the configured interval (on by
+     * default, 6 h). Idempotent — safe to call every launch: KEEP keeps the
+     * existing period intact; only a settings change (or the switch off) moves it.
+     */
     fun schedulePeriodic(context: Context) {
-        val request = PeriodicWorkRequestBuilder<RingSyncWorker>(PERIOD_HOURS, TimeUnit.HOURS)
+        if (!autoSyncEnabled(context)) {
+            WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_NAME)
+            return
+        }
+        enqueuePeriodic(context, autoSyncIntervalHours(context), ExistingPeriodicWorkPolicy.KEEP)
+    }
+
+    /** Settings toggle/interval change: persists and re-applies immediately. */
+    fun setAutoSync(context: Context, enabled: Boolean, hours: Long) {
+        Prefs.of(context).edit()
+            .putBoolean(Prefs.AUTO_SYNC_ENABLED, enabled)
+            .putLong(Prefs.AUTO_SYNC_INTERVAL_HOURS, hours.coerceAtLeast(1L))
+            .apply()
+        if (!enabled) {
+            WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_NAME)
+        } else {
+            // REPLACE: an explicit settings change means the user wants the new
+            // cadence, so the period restarts from now.
+            enqueuePeriodic(context, hours, ExistingPeriodicWorkPolicy.REPLACE)
+        }
+    }
+
+    private fun enqueuePeriodic(context: Context, hours: Long, policy: ExistingPeriodicWorkPolicy) {
+        val request = PeriodicWorkRequestBuilder<RingSyncWorker>(hours.coerceAtLeast(1L), TimeUnit.HOURS)
             .setInputData(workDataOf(RingSyncWorker.KEY_SOURCE to RingSyncWorker.SOURCE_SCHEDULED))
             .addTag(TAG)
             .build()
-        // KEEP: don't reset the 6-hour clock (or the current run) on every app launch.
+        // KEEP (launch path): don't reset the period clock on every app start.
         WorkManager.getInstance(context)
-            .enqueueUniquePeriodicWork(PERIODIC_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+            .enqueueUniquePeriodicWork(PERIODIC_NAME, policy, request)
     }
 
     /**

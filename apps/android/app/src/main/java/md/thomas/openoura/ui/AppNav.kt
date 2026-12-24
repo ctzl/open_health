@@ -37,10 +37,13 @@ sealed interface Route {
 }
 
 @Composable
-fun AppNav(vm: SummaryViewModel, ring: RingSync, modifier: Modifier = Modifier) {
+fun AppNav(vm: SummaryViewModel, ring: RingSync, initialRoute: String = "", modifier: Modifier = Modifier) {
     val colors = Obs.colors
     val context = LocalContext.current
-    var route by remember { mutableStateOf<Route>(Route.Home) }
+    // The sync notification's tap intent asks for the Sync screen by name.
+    var route by remember {
+        mutableStateOf<Route>(if (initialRoute == "sync") Route.Sync else Route.Home)
+    }
     // Which day the home hero shows (null = newest). Hoisted above the `when` so
     // stepping to an older day, opening its report, and coming back keeps the
     // selection — this is the "see past days" affordance.

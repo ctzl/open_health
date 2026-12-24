@@ -8,8 +8,10 @@ class OpenOuraApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Diagnostics.bootstrap(this)
-        // Register the recurring 6-hour background sync (idempotent). The app-start and
-        // manual syncs are enqueued on demand elsewhere; this is the only autonomous one.
+        // Register the recurring background sync at the user's configured interval
+        // (on by default; Settings → "background sync"). Idempotent. The app-start
+        // and manual syncs are enqueued on demand elsewhere; this is the only
+        // autonomous one.
         SyncScheduler.schedulePeriodic(this)
     }
 }

@@ -20,7 +20,8 @@ class MainActivity : ComponentActivity() {
                 val ring: RingSync = viewModel()
                 // System-bar insets are applied once inside AppNav, so every destination
                 // gets them rather than only the ones that accept a modifier.
-                AppNav(vm = vm, ring = ring)
+                // The sync notification's tap intent carries nav=sync.
+                AppNav(vm = vm, ring = ring, initialRoute = intent?.getStringExtra("nav") ?: "")
             }
         }
     }

@@ -219,6 +219,12 @@ object Prefs {
     const val HEALTH_EXPORT_ENABLED = "health.export.enabled"
     const val HEALTH_EXPORT_FP = "health.export.fp"
 
+    // Background auto-sync (the periodic WorkManager job): user-controllable
+    // on/off and interval. Default: on, every 6 hours (the long-standing
+    // behaviour). Settings → "background sync" writes these and re-applies.
+    const val AUTO_SYNC_ENABLED = "sync.auto.enabled"
+    const val AUTO_SYNC_INTERVAL_HOURS = "sync.auto.interval-hours"
+
     fun of(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 }

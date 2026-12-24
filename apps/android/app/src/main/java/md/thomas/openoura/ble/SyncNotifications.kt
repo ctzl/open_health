@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.work.ForegroundInfo
+import md.thomas.openoura.MainActivity
 import md.thomas.openoura.R
 
 /**
@@ -20,6 +21,7 @@ import md.thomas.openoura.R
  */
 object SyncNotifications {
     const val ID = 1
+    const val RESULT_ID = 2
     private const val CHANNEL = "ring-sync"
 
     fun ensureChannel(context: Context) {
@@ -34,14 +36,48 @@ object SyncNotifications {
         )
     }
 
+    /** Tapping any of these opens the app on the Sync screen — a notification is a door. */
+    private fun openSyncIntent(context: Context): android.app.PendingIntent {
+        val intent = android.content.Intent(context, MainActivity::class.java)
+            .putExtra("nav", "sync")
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return android.app.PendingIntent.getActivity(
+            context, 0, intent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     fun build(context: Context, text: String): Notification {
         ensureChannel(context)
         return Notification.Builder(context, CHANNEL)
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_sync)
+            .setContentIntent(openSyncIntent(context))
             .setOngoing(true)
             .build()
+    }
+
+    /**
+     * A dismissible result line posted only when a background sync actually landed
+     * new data. The ongoing progress notification belongs to the foreground
+     * service and is gone the moment the worker ends — without this, a completed
+     * sync left only that service notification behind, and it had nothing to do
+     * when tapped.
+     */
+    fun showResult(context: Context, text: String) {
+        ensureChannel(context)
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm?.notify(
+            RESULT_ID,
+            Notification.Builder(context, CHANNEL)
+                .setContentTitle(context.getString(R.string.app_name))
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_sync)
+                .setContentIntent(openSyncIntent(context))
+                .setAutoCancel(true)
+                .build(),
+        )
     }
 
     /**

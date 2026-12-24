@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import md.thomas.openoura.core.Core
+import md.thomas.openoura.ble.SyncScheduler
 import md.thomas.openoura.store.Prefs
 import md.thomas.openoura.store.SmbDb
 import md.thomas.openoura.store.SummaryCache
@@ -69,6 +70,8 @@ fun SettingsScreen(vm: SummaryViewModel, onBack: () -> Unit) {
     ) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var auto by remember { mutableStateOf(SyncScheduler.autoSyncEnabled(context)) }
+    var hours by remember { mutableStateOf(SyncScheduler.autoSyncIntervalHours(context)) }
     var ring by remember { mutableStateOf(p.getString(Prefs.RING_SERIAL, "") ?: "") }
     var rings by remember { mutableStateOf<List<String>>(emptyList()) }
     LaunchedEffect(Unit) { rings = withContext(Dispatchers.IO) { Core.rings(context) } }
@@ -149,6 +152,51 @@ fun SettingsScreen(vm: SummaryViewModel, onBack: () -> Unit) {
                 if (busy) (status ?: "…") else status ?: "",
                 fontFamily = Obs.mono, fontSize = 12.sp, color = colors.ink2,
             )
+
+            // Background auto-sync control: the periodic ring sync the app has
+            // always run on a fixed 6 h cadence — now user-owned (off, or a
+            // chosen interval). Applies immediately, no save button.
+            Rule("background sync")
+            Text(
+                "The app syncs your ring in the background on a schedule, so data " +
+                    "is fresh when you next open it. Turn it off to sync only " +
+                    "from the Sync screen.",
+                fontFamily = Obs.prose, fontSize = 13.sp, color = colors.ink2,
+            )
+            Row(
+                Modifier.fillMaxWidth().clickable {
+                    auto = !auto
+                    SyncScheduler.setAutoSync(context, auto, hours)
+                    status = if (auto) "background sync on — every $hours h" else "background sync off"
+                }.padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier.padding(top = 4.dp)
+                        .background(
+                            if (auto) colors.good else colors.rule,
+                            RoundedCornerShape(4.dp),
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(if (auto) "on" else "off",
+                        fontFamily = Obs.mono, fontSize = 11.sp,
+                        color = colors.ink)
+                }
+                Text("Sync the ring in the background",
+                    fontFamily = Obs.prose, fontSize = 14.sp, color = colors.ink)
+            }
+            if (auto) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SyncScheduler.INTERVAL_CHOICES_HOURS.forEach { h ->
+                        Action(if (hours == h) "${h} h ✓" else "${h} h") {
+                            hours = h
+                            SyncScheduler.setAutoSync(context, true, h)
+                            status = "background sync — every $h h (the wait restarts from now)"
+                        }
+                    }
+                }
+            }
 
             // Ring picker: a shared DB can hold more than one ring (docs/clients.md
             // → resolve_summary_serial). Writing the pref immediately keeps this

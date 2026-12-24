@@ -78,9 +78,23 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         statuses.close()
         publisher.join()
 
+        // A background sync that landed new data gets one dismissible result line
+        // (the ongoing progress notification is the foreground service's and dies
+        // with the worker). A manual sync needs none — the user is looking at the
+        // Sync screen — and a sync with nothing new stays silent.
+        if (source != SOURCE_MANUAL && report != null && report.inserted > 0u) {
+            runCatching {
+                SyncNotifications.showResult(
+                    applicationContext,
+                    "ring synced — ${report.inserted} new event(s)",
+                )
+            }
+        }
+
         // Return success either way: the engine already ran its own in-run retries, and a
-        // periodic worker reschedules itself in six hours regardless. Reporting `retry`
-        // here would only add a second, redundant backoff on top of the engine's.
+        // periodic worker reschedules itself on the configured cadence regardless.
+        // Reporting `retry` here would only add a second, redundant backoff on top of
+        // the engine's.
         Result.success(report?.let(::successData) ?: workDataOf(KEY_STATUS to lastStatus))
     }
 
