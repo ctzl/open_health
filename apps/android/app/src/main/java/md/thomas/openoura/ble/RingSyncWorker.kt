@@ -78,6 +78,15 @@ class RingSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         statuses.close()
         publisher.join()
 
+        // A status line can re-post the ongoing notification just as the foreground
+        // service is stopping — nothing else would ever remove that straggler (it
+        // is ongoing, so the shade can't dismiss it either). Cancel it here, at the
+        // one moment we know the worker is done.
+        runCatching {
+            applicationContext.getSystemService(NotificationManager::class.java)
+                ?.cancel(SyncNotifications.ID)
+        }
+
         // A background sync that landed new data gets one dismissible result line
         // (the ongoing progress notification is the foreground service's and dies
         // with the worker). A manual sync needs none — the user is looking at the
